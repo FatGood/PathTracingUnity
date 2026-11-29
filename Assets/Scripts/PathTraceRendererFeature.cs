@@ -14,14 +14,15 @@ using URPPT.Rendering;
 ///                                  GBuffer1(normal+rough) + Diffuse/Specular Albedo（RR 材质分解）
 ///   2. MotionVector kernel       → MotionVectorRT + LinearDepthRT（DLSS RR 辅助图）
 ///   3. NGX DLSS RR Evaluate（native）→ 全分辨率输出
-///   4. Blit → 相机颜色目标
+///   4. 后置段 PostGraph：Bloom（线性 HDR 泛光）→ Tonemap → Blit 到相机颜色目标
 ///
 /// 用法：
 ///   1. 场景中存在挂载 ModelManager 的 GameObject（负责收集模型/材质并推送 native）；
 ///   2. 场景中存在挂载 LightManager 的 GameObject（负责收集光源）；
 ///   3. 在 URP Renderer 资产的 Renderer Features 列表中添加本特性；
 ///   4. 将 DlssAux.compute 资产拖入 motionVectorShader 字段（启用 DLSS 时必需）；
-///   5. 播放后画面显示 Vulkan 路径追踪 + DLSS RR 重建结果。
+///   5. （可选）把 Assets/Settings/PostGraphSettings.asset 拖到 postGraphSettings 字段调泛光/tonemap；
+///   6. 播放后画面显示 Vulkan 路径追踪 + DLSS RR 重建结果。
 ///
 /// 说明：软件路径追踪链路（HLSL 光线求交 + 自研时域累积/空域滤波 + ReSTIR GI）与
 ///       tinybvh 依赖已移除；DLSS 只保留 RR（SR 与 debug 深度图分支已删除）。
@@ -80,6 +81,11 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
 
     [Tooltip("质量模式：0=Quality(1.5x) 1=Balanced(1.7x) 2=Performance(2x) 3=UltraPerformance(3x)")]
     [Range(0, 3)] public int dlssQualityMode = 1;
+
+    [Header("后置段（Bloom / Tonemap）")]
+    [Tooltip("后置段参数资产：泛光阈值/强度/级数、tonemap 曲线。留空时使用内置默认值（与资产默认值一致）。\n" +
+             "参数不写进本 Renderer 资产，避免共享的 URP-PathTrace-Renderer.asset 不断膨胀。")]
+    public PostGraphSettings postGraphSettings;
 
     [Header("GPU 计时（调试）")]
     [Tooltip("每帧读取 native 侧 vkCmdWriteTimestamp 的分段耗时，并按间隔把平均占比打印到 Console。\n" +
@@ -719,29 +725,68 @@ public class PathTraceRenderPass : ScriptableRenderPass
             VptTrace.Stage("Execute:BlitDirectFallback");
             cmd.Blit(source, colorTarget);
         }
+        else if (!_loggedPostChain)
+        {
+            // 拓扑要到第一次 Execute 才编译出来，这里才是能打出资源/pass 清单的时机
+            _loggedPostChain = true;
+            VptTrace.Line(_postGraph.DumpChain());
+        }
     }
 
     /// <summary>延迟创建后置段：材质依赖 shader 导入，放到第一次执行时更稳。</summary>
     private void EnsurePostGraph()
     {
+        // 参数资产可能在运行中被换掉（Inspector 拖另一个资产）：拓扑与参数来源都变了，重建整张图。
+        var settings = _feature.postGraphSettings != null
+            ? _feature.postGraphSettings
+            : PostGraphSettings.Default;
+
+        if (_postGraph != null && !ReferenceEquals(settings, _settings))
+        {
+            VptTrace.Line("PostGraph: settings asset changed, rebuilding graph");
+            _postGraph.Dispose();
+            _postGraph = null;
+        }
+
         if (_postGraph != null)
             return;
 
-        Shader shader = Shader.Find("Hidden/URPPT/PostTonemap");
+        _settings = settings;
+
+        if (_postGraphMaterials.Tonemap == null)
+            _postGraphMaterials.Tonemap = CreatePostMaterial("Hidden/URPPT/PostTonemap", "tonemap");
+        if (_postGraphMaterials.Bloom == null)
+            _postGraphMaterials.Bloom = CreatePostMaterial("Hidden/URPPT/PostBloom", "bloom");
+
+        // 两个 shader 都找不到：图无法产出画面，退回旧的直接 Blit。
+        if (_postGraphMaterials.Tonemap == null && _postGraphMaterials.Bloom == null)
+            return;
+
+        // 捕获快照：lambda 只在 Rebuild 时执行，这里不希望它读到之后被改的字段。
+        var materials = _postGraphMaterials;
+        var graphSettings = _settings;
+        _postGraph = new PostGraph(
+            (b, i) => PostGraphPipeline.Build(b, i, materials, graphSettings),
+            () => graphSettings.TopologyHash());
+
+        VptTrace.Line("PostGraph: created (topology compiled on first Execute)");
+    }
+
+    private Material CreatePostMaterial(string shaderName, string label)
+    {
+        Shader shader = Shader.Find(shaderName);
         if (shader == null)
         {
-            if (!_warnedNoTonemapShader)
+            if (!_warnedMissingPostShader)
             {
-                _warnedNoTonemapShader = true;
-                Debug.LogWarning("[PathTrace] 后置段已开启，但找不到 tonemap shader " +
-                                 "(Hidden/URPPT/PostTonemap)，回退到直接 Blit。");
+                _warnedMissingPostShader = true;
+                Debug.LogWarning($"[PathTrace] 后置段已开启，但找不到 {label} shader ({shaderName})；" +
+                                 "该 pass 将被跳过。");
             }
-            return;
+            return null;
         }
 
-        _tonemapMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
-        _postGraph = new PostGraph((b, i) =>
-            PostGraphPipeline.Build(b, i, _tonemapMaterial));
+        return new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
     }
 
     public void Dispose()
@@ -759,14 +804,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
             _postGraph = null;
         }
 
-        if (_tonemapMaterial != null)
-        {
-            if (Application.isPlaying)
-                UnityEngine.Object.Destroy(_tonemapMaterial);
-            else
-                UnityEngine.Object.DestroyImmediate(_tonemapMaterial);
-            _tonemapMaterial = null;
-        }
+        DestroyPostMaterial(ref _postGraphMaterials.Tonemap);
+        DestroyPostMaterial(ref _postGraphMaterials.Bloom);
 
         if (_gpuPinned.IsAllocated)
             _gpuPinned.Free();
@@ -802,10 +841,24 @@ public class PathTraceRenderPass : ScriptableRenderPass
     private Matrix4x4 _prevView;
     private Matrix4x4 _prevProj;
 
-    // ── 后置段（v1: Tonemap）──
+    // ── 后置段（Bloom + Tonemap）──
     private PostGraph _postGraph;
-    private Material _tonemapMaterial;
-    private bool _warnedNoTonemapShader;
+    private PostGraphMaterials _postGraphMaterials;
+    private PostGraphSettings _settings;
+    private bool _warnedMissingPostShader;
+    private bool _loggedPostChain;
+
+    private static void DestroyPostMaterial(ref Material material)
+    {
+        if (material == null)
+            return;
+
+        if (Application.isPlaying)
+            UnityEngine.Object.Destroy(material);
+        else
+            UnityEngine.Object.DestroyImmediate(material);
+        material = null;
+    }
 
     private void EnsureRTs(int w, int h, int outW, int outH)
     {

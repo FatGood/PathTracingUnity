@@ -6,19 +6,20 @@ using UnityEngine.Rendering;
 namespace URPPT.Rendering
 {
     /// <summary>
-    /// 后置段的轻量 Pass 图（v1：Import → [Tonemap] → Present）。
+    /// 后置段的轻量 Pass 图（Import → [Bloom] → [Tonemap] → Present）。
     ///
     /// 职责：按注册顺序执行 pass、解析句柄、在 Rebuild 时分配/复用 RT、把最终颜色写到 cameraColor。
     /// 非职责：不管理前置段（PT/DLSS）的 RT、不重建 DLSS、不碰 native 资源。
     ///
-    /// 生命周期：拓扑只在配置变化时重建（分辨率/输入格式/开关），每帧只执行。
-    /// 参数来自 PostGraphConfig（不序列化到 Renderer 资产）。
+    /// 生命周期：拓扑只在配置变化时重建（分辨率 / 输入格式 / 开关 / mip 级数），每帧只执行。
+    /// 参数来自 PostGraphSettings（独立资产，不序列化到 Renderer 资产）。
     /// </summary>
     public sealed class PostGraph : IDisposable
     {
         public delegate RgTexture BuildFunc(PostGraphBuilder g, FrameInputs inputs);
 
         readonly BuildFunc _build;
+        readonly Func<int> _topologyKey;
         readonly PostGraphPool _pool = new PostGraphPool();
 
         CompiledPlan _plan;
@@ -26,11 +27,16 @@ namespace URPPT.Rendering
         bool _hasKey;
         int _keyW, _keyH;
         int _keyColorW, _keyColorH, _keyColorFormat;
-        bool _keyTonemap;
+        int _keyTopology;
 
-        public PostGraph(BuildFunc build)
+        /// <param name="topologyKey">
+        /// 影响拓扑（pass / 资源数量）的配置签名。签名变了会重建图；只影响 uniform 的参数
+        /// 不必进签名（每帧直接读）。
+        /// </param>
+        public PostGraph(BuildFunc build, Func<int> topologyKey = null)
         {
             _build = build ?? throw new ArgumentNullException(nameof(build));
+            _topologyKey = topologyKey;
         }
 
         /// <summary>
@@ -126,8 +132,10 @@ namespace URPPT.Rendering
                 _keyColorFormat != (int)color.format)
                 return true;
 
-            return _keyTonemap != PostGraphConfig.TonemapEnabled;
+            return _keyTopology != CurrentTopology();
         }
+
+        int CurrentTopology() => _topologyKey != null ? _topologyKey() : 0;
 
         void Rebuild(int w, int h, FrameInputs inputs)
         {
@@ -199,7 +207,7 @@ namespace URPPT.Rendering
             _keyColorW = inputs.Color.width;
             _keyColorH = inputs.Color.height;
             _keyColorFormat = (int)inputs.Color.format;
-            _keyTonemap = PostGraphConfig.TonemapEnabled;
+            _keyTopology = CurrentTopology();
         }
 
         static void ResolveSize(RgTextureDesc desc, int outW, int outH, out int w, out int h)

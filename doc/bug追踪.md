@@ -480,13 +480,56 @@ VULKAN: VALIDATION ERROR: (vkCmdPipelineBarrier)
 
 ---
 
+## BUG-006 【误判，已撤销】「清理逻辑分叉：`public void Dispose()` 隐藏基类方法」
+
+| 字段 | 内容 |
+|---|---|
+| 级别 | —（问题不成立） |
+| 状态 | **已撤销**（2026-11-29 实机日志证伪） |
+| 首次记录 | 2026-11-29 |
+| 撤销时间 | 2026-11-29（加诊断日志 + 读 `Editor.log` 调用栈） |
+
+> 保留这条是为了避免以后重新"发现"同一个错误结论。**不要**再按它去改清理逻辑。
+
+### 当初的判断（错的）
+
+代码审查时看到 `PathTraceRendererFeature.cs` 里同时存在 `Dispose(bool disposing)`（272 行）和 `public void Dispose()`（792 行），后者里装着 `VPT_DLSS_Destroy()` / `_postGraph.Dispose()` / `ReleaseRTs()` / `_gpuPinned.Free()`。我误以为两者同属 `PathTraceRendererFeature`，于是判定：`ScriptableRendererFeature.Dispose()` 是非虚方法，子类同签名写法属于 hiding、不参与派发，那半截清理是死代码。
+
+### 为什么错
+
+792 行的 `public void Dispose()` **不属于 feature**，而属于同文件里的另一个顶层类 `PathTraceRenderPass`（297 行起）。它是 pass 自己的清理方法，由 feature 的 `Dispose(bool)` 在 `_pass?.Dispose()`（276 行）处**按具体类型直接调用**，压根不存在"隐藏派发"问题。
+
+`Editor.log` 里的调用栈是实锤：
+
+```
+PathTraceRenderPass:Dispose ()                          ← 792 行的那个方法
+PathTraceRendererFeature:Dispose (bool)                 ← 276 行 _pass?.Dispose()
+ScriptableRendererFeature:Dispose ()
+ScriptableRenderer:Dispose ()                           ← 遍历 rendererFeatures 调 Dispose()
+UniversalRenderPipelineAsset:DestroyRenderers ()
+```
+
+`Logs/VPT-trace-csharp.log` 也逐条对得上（每次销毁都跟着一次清理）：
+
+```
+[2026-11-29 21:53:57.523][f 020158] Feature.Dispose (disposing=True)
+[2026-11-29 21:53:57.523][f 020158] [RT] ReleaseRTs #1
+```
+
+### 结论
+
+- 清理链路是通的：每次渲染器销毁（退出 Play、域重载、切 RP Asset、运行中改 Renderer Data 触发重建）都会走 `feature.Dispose(bool)` → `pass.Dispose()` → `ReleaseRTs()` / 后置段材质 / `_dlssInitialized = false` / `VPT_DLSS_Destroy()`，之后 feature 再做 `NativeBridge.Shutdown()` 与 `VptTrace.Shutdown()`。没有泄漏，也没有死代码。
+- 随之撤销的还有一个衍生猜测：`_dlssInitialized` 不会在重建后残留为 true（它在 pass 的 `Dispose()` 里被复位），所以"改 Renderer 资产会导致 RR 静默失效"不成立。
+- 教训：**一个文件里两个类**时，"同名方法"不等于"同一个类的方法"。判断派发关系前先确认类边界（`grep '^\s*class '`），或者干脆在两边各打一条日志看调用栈——这次就是靠日志在 10 分钟内推翻了三轮纯推断。
+
+---
 ## 本批次已处理（不再跟踪，仅供回溯）
 
 | 问题 | 结论 |
 |---|---|
 | 验证层 4 个规范违背（01387 / 03328 / 02601 / 03047） | 见 **BUG-005**（含现象、根因、改法、复验与教训） |
 | 退化 mesh 被 native 跳过 → BLAS 索引错位（P0） | C# 侧在登记 BLAS 之前挡掉「不可读 / 0 顶点 / 0 三角形」的 mesh，保持 `blasID == 登记顺序 == mesh 索引` 不变量，native 的 `SKIP degenerate` 分支不再可能命中 |
-| `VptTrace` 看门狗线程从未回收（P1） | `PathTraceRendererFeature.Dispose` 末尾补 `VptTrace.Shutdown()`（实测退出 Play 会走到 Dispose，日志可见 `Feature.Dispose (disposing=True)`） |
+| `VptTrace` 看门狗线程从未回收（P1） | `PathTraceRendererFeature.Dispose(bool)`（272 行）末尾补 `VptTrace.Shutdown()`（实测退出 Play 会走到它，日志可见 `Feature.Dispose (disposing=True)`） |
 | C# 诊断日志每帧 2 行、无轮转（P1） | 去掉 `Execute enter` / `Execute exit` 两行 per-frame `Line()`，改 60 帧一条心跳；卡死定位仍靠 `Stage()` + 看门狗 |
 | `VPT_EnvFlag` 注释称"读取结果缓存"与实现不符 | 修正注释，说明每次调用都真读环境变量、以及各开关的实际调用频率 |
 | `VPTTrace::Path()` 出锁后返回 `c_str()` 的悬垂指针风险（P2） | 不改实现，改为在 `vpt_trace.h` / `vpt_api.h` 写明生命周期与「调用方必须立即拷贝」的约定；彻底修复方案（固定静态缓冲）写在那两处注释里 |

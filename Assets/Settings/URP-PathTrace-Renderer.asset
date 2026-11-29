@@ -80,6 +80,7 @@ MonoBehaviour:
   m_Name: PathTraceRendererFeature
   m_EditorClassIdentifier: 
   m_Active: 1
+  postGraphSettings: {fileID: 11400000, guid: beadb91cd42e47c0ab62e5717e8cb4a2, type: 2}
   onlyGameCamera: 1
   motionVectorShader: {fileID: 7200000, guid: b7f0d0256d3797a44bb3711ac875d1a7, type: 3}
   outputFormat: 2
