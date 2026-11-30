@@ -58,7 +58,7 @@ public struct PathMaterial
     public float   metallic;        // 4B
     public float   roughness;       // 4B
     public float   bumpScale;       // 4B - normal map strength (_BumpScale)
-    public uint    flags;           // 4B - bit0:hasBaseMap, bit1:hasMetalRough, bit2:hasNormal, bit3:hasEmissive,
+    public uint    flags;           // 4B - bit0:hasBaseMap, bit1:hasMetalRough, bit2:hasNormal, bit3:emissiveOn,
                                     //       bit4:transparent, bit5:volume, bit6:thinWalled, bit7:alphaTest
     // -- 32B --
     public Vector4 emissionColor;   // 16B - emissive tint (_EmissionColor rgb + intensity)
@@ -120,7 +120,7 @@ public static class MaterialFlags
     public const uint MAT_HAS_BASE       = 1u;
     public const uint MAT_HAS_MR         = 2u;
     public const uint MAT_HAS_NORMAL     = 4u;
-    public const uint MAT_HAS_EMISS      = 8u;
+    public const uint MAT_HAS_EMISS      = 8u;   // bit3: _EMISSION 开 且有发光贡献（贴图或非黑颜色）
     public const uint MAT_IS_TRANSPARENT = 16u;  // bit4: 材质启用透射
     public const uint MAT_IS_VOLUME      = 32u;  // bit5: 有厚度玻璃 → Beer-Lambert 体积分支
     public const uint MAT_IS_THIN_WALLED = 64u;  // bit6: 零厚度薄壁 → 保留原 double-tint 语义
@@ -722,29 +722,39 @@ public class ModelManager : MonoBehaviour
             flags |= MaterialFlags.MAT_HAS_NORMAL;
         }
 
-        // Emission map
-        Texture2D emissionTex = null;
-        if (mat.HasProperty("_EmissionMap"))
-            emissionTex = mat.GetTexture("_EmissionMap") as Texture2D;
-        if (emissionTex != null)
+        // ── Emission：以 URP 的 _EMISSION 关键字作为唯一开关 ──
+        // 光栅端 SampleEmission（SurfaceInput.hlsl）整个函数体被 #ifndef _EMISSION 包住，
+        // 所以材质 Inspector 的 Emission 勾选（globalIlluminationFlags → _EMISSION）
+        // 才是「发不发光」的判据；贴图/颜色只决定「开着的时候乘出多少」。
+        // 反面案例：Glass_StainedMosaic.mat 关着 Emission（m_LightmapFlags=4、无 _EMISSION），
+        // 但 _EmissionMap 指向 basecolor、_EmissionColor 是 0.3 灰 —— 旧逻辑只凭「贴图在 /
+        // 颜色非黑」就置 MAT_HAS_EMISS，导致路径追踪里这块彩窗凭空自发光。
+        // 不用 globalIlluminationFlags 当判据：它只在 GUI 保存时与 keyword 同步，
+        // 脚本 EnableKeyword 或导入器生成的材质会与 keyword 不一致（旧注释里的
+        // New Material 1.mat 正是这种情况，且该测试资产已删除）。
+        // 本管线按 URP Lit 语义取材质（同 _Surface/_MetallicGlossMap），_EMISSION 恒存在。
+        bool emissionOn = false;
+        if (mat.HasProperty("_EmissionColor") || mat.HasProperty("_EmissionMap"))
+            emissionOn = mat.IsKeywordEnabled("_EMISSION");
+
+        // Emission map：仅在开关开启时注册，避免关闭的材质白占 EmissiveArray slice
+        if (emissionOn && mat.HasProperty("_EmissionMap"))
         {
-            pm.emissiveTexID = texMgr.RegisterEmissive(emissionTex);
-            flags |= MaterialFlags.MAT_HAS_EMISS;
+            Texture2D emissionTex = mat.GetTexture("_EmissionMap") as Texture2D;
+            if (emissionTex != null)
+            {
+                pm.emissiveTexID = texMgr.RegisterEmissive(emissionTex);
+                flags |= MaterialFlags.MAT_HAS_EMISS;
+            }
         }
 
-        // ── emissive color：与光栅 URP Lit 自发光语义对齐 ──
-        // 光栅端 SampleEmission（SurfaceInput.hlsl）仅受 _EMISSION keyword 门控，
-        // 贴图未绑定采样默认纹理 → 仅设置 HDR _EmissionColor（无贴图）即自发光。
-        // 原实现仅在 _EmissionMap 存在时打 MAT_HAS_EMISS，导致"只设颜色"的材质
-        // 在路径追踪中丢失自发光，故补齐颜色非黑判定。
-        // 不采用 EmissiveIsBlack 作否定判据：资产实证 New Material 1.mat
-        // m_LightmapFlags=4 且 HDR 颜色、光栅下自发光正常，该 flag 与"GUI 关闭
-        // 后残留颜色"的状态不可区分，会误杀在用的发光材质。
-        if (mat.HasProperty("_EmissionColor"))
+        // emissive color：与光栅一致（_EmissionMap × _EmissionColor，alpha 不参与）
+        // 只设 HDR 颜色、不带贴图的「纯颜色自发光」仍然生效（此时光栅本就发光）。
+        if (emissionOn && mat.HasProperty("_EmissionColor"))
         {
             Color ec = mat.GetColor("_EmissionColor");
             // HDR 强度等比钳制：防 RGBA16F（规划中的 emissiveRT）half 溢出与极端
-            // firefly（New Material 2.mat 曾出现 float.MaxValue）
+            // firefly（历史资产曾出现 float.MaxValue）
             const float MaxEmission = 1e4f;
             float maxComp = Mathf.Max(ec.r, Mathf.Max(ec.g, ec.b));
             if (maxComp > MaxEmission)
@@ -752,9 +762,12 @@ public class ModelManager : MonoBehaviour
                 float scale = MaxEmission / maxComp;
                 ec.r *= scale; ec.g *= scale; ec.b *= scale;
             }
-            pm.emissionColor = ec;
+            // 颜色为黑 → 光栅 map×0 同样是 0，保持 emissionColor = zero
             if (maxComp > 1e-5f)
+            {
+                pm.emissionColor = ec;
                 flags |= MaterialFlags.MAT_HAS_EMISS;
+            }
         }
         pm.flags = flags;
 

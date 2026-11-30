@@ -93,7 +93,7 @@ main() 里按 flags 分派：不透明 / 薄片 / 体积
 |---|---|---|
 | 0 | `albedo` (vec4) | `_BaseColor`，**alpha 参与 transmission 推导** |
 | 16 | `metallic` / `roughness` / `bumpScale` / `flags` | roughness = `1 - _Smoothness`，钳到 `[0.02, 1]` |
-| 32 | `emissionColor` | `_EmissionColor`（HDR 钳到 1e4） |
+| 32 | `emissionColor` | `_EmissionColor`（HDR 钳到 1e4）；仅当 `_EMISSION` 关键字开启时写入，否则保持 0 |
 | 48 | `baseTexID` / `metalRoughTexID` / `normalTexID` / `emissiveTexID` | Texture2DArray 的 slice 索引，`0xFFFFFFFF` = 无 |
 | 64 | `uvScaleOffset` | xy = tiling，zw = offset |
 | 80 | `transmission` | **运行期被 shader 覆盖**（见 §3.1），C# 写入值仅供参考 |
@@ -114,7 +114,7 @@ main() 里按 flags 分派：不透明 / 薄片 / 体积
 #define MAT_HAS_BASE       1u   // bit0
 #define MAT_HAS_MR         2u   // bit1
 #define MAT_HAS_NORMAL     4u   // bit2
-#define MAT_HAS_EMISS      8u   // bit3
+#define MAT_HAS_EMISS      8u   // bit3：_EMISSION 开 且有发光贡献（贴图或非黑颜色）
 #define MAT_IS_TRANSPARENT 16u  // bit4：启用半透明 BSDF（决定"是否走透射分支"）
 #define MAT_IS_VOLUME      32u  // bit5：有厚度玻璃 → Beer-Lambert 分支
 #define MAT_IS_THIN_WALLED 64u  // bit6：零厚度薄壁（C# 统计/阅读用）
