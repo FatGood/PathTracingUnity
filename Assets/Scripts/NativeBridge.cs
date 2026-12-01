@@ -122,6 +122,9 @@ public static class NativeBridge
     /// <summary>
     /// Phase 1: 准备路径追踪 dispatch（在 IssuePluginEvent 之前调用）。
     /// 访问 Unity 纹理、填充 UBO、更新描述符集，不提交命令缓冲。
+    /// fogPtr/fogWidth/fogHeight **追加在参数表末尾**：万一加载到旧 DLL，多出来的 3 个参数
+    /// 会被忽略（退化成无雾），而不是让前面的指针参数整体错位（那会拿错指针去 AccessTexture）。
+    /// fogWidth/fogHeight：雾图尺寸（= 输出分辨率），雾 pass 的 dispatch extent 用它。
     /// </summary>
     [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
     public static extern void VPT_PrepareDispatch(
@@ -130,7 +133,41 @@ public static class NativeBridge
         IntPtr baseColorPtr, IntPtr metallicRoughPtr, IntPtr normalPtr, IntPtr emissivePtr,
         int width, int height,
         IntPtr cameraData,
-        int lightCount, int samplesPerPixel);
+        int lightCount, int samplesPerPixel,
+        IntPtr fogPtr, int fogWidth, int fogHeight);
+
+    /// <summary>
+    /// 每帧上传雾盒数组（必须在 VPT_PrepareDispatch 之前调用）。
+    /// native 侧 memcpy 到常驻 host-visible SSBO（binding 20），并在下一个 dispatch 的
+    /// barrier 里做 HOST_WRITE → SHADER_READ。盒数据最多滞后 1~3 帧（与 UBO 同一套假设）。
+    /// </summary>
+    /// <param name="boxes">指向 VPT_FogBox 数组（48B/元素，pinned）</param>
+    /// <param name="count">盒数（超过 MaxFogBoxes 时 native 侧截断）</param>
+    [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
+    public static extern void VPT_UpdateFogBoxes(IntPtr boxes, int count);
+
+    private static bool s_FogBoxApiMissing;
+
+    /// <summary>
+    /// 安全版雾盒上传：加载到旧版 DLL（没有该导出）时只告警一次并停用，
+    /// 而不是每帧抛 EntryPointNotFoundException 打断渲染循环。
+    /// 正常路径与直接调用 VPT_UpdateFogBoxes 完全等价。
+    /// </summary>
+    public static void SafeUpdateFogBoxes(IntPtr boxes, int count)
+    {
+        if (s_FogBoxApiMissing)
+            return;
+        try
+        {
+            VPT_UpdateFogBoxes(boxes, count);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            s_FogBoxApiMissing = true;
+            Debug.LogWarning("[NativeBridge] 当前 DLL 缺少 VPT_UpdateFogBoxes（旧版插件）：雾盒不会上传。" +
+                             "请重新编译并替换 Assets/Plugins/x86_64/VulkanPathTracePlugin.dll，然后重启编辑器。");
+        }
+    }
 
     /// <summary>
     /// 获取渲染回调函数指针（供 CommandBuffer.IssuePluginEvent 使用）。
@@ -165,11 +202,11 @@ public static class NativeBridge
         public int age;
     }
 
-    private static readonly TexPtrSlot[] s_TexPtrSlots = new TexPtrSlot[18];
+    private static readonly TexPtrSlot[] s_TexPtrSlots = new TexPtrSlot[19];
     private static readonly bool s_PtrCacheEnabled =
         string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VPT_NO_PTR_CACHE"));
 
-    /// <summary>取（带缓存的）原生纹理指针。slot 0..9 = PT，10..17 = DLSS。</summary>
+    /// <summary>取（带缓存的）原生纹理指针。slot 0..9 = PT，10..17 = DLSS，18 = 雾图。</summary>
     private static IntPtr CachedPtr(int slot, UnityEngine.Texture tex)
     {
         if (tex == null) return IntPtr.Zero;
@@ -201,10 +238,10 @@ public static class NativeBridge
     public static IntPtr PrepareDispatch(
         UnityEngine.RenderTexture outputRT, UnityEngine.RenderTexture gbuf0RT, UnityEngine.RenderTexture gbuf1RT,
         UnityEngine.RenderTexture diffuseAlbedoRT, UnityEngine.RenderTexture specularAlbedoRT,
-        UnityEngine.RenderTexture specGuideRT,
+        UnityEngine.RenderTexture specGuideRT, UnityEngine.RenderTexture fogRT,
         UnityEngine.Texture2DArray baseColorArr, UnityEngine.Texture2DArray metallicRoughArr,
         UnityEngine.Texture2DArray normalArr, UnityEngine.Texture2DArray emissiveArr,
-        int width, int height, ref VPT_CameraData cameraData,
+        int width, int height, int fogWidth, int fogHeight, ref VPT_CameraData cameraData,
         int lightCount, int samplesPerPixel)
     {
         // 带缓存（见 CachedPtr）：每帧都调 GetNativeTexturePtr 会耗尽 Unity resource ID
@@ -214,6 +251,7 @@ public static class NativeBridge
         IntPtr diffuseAlbedoPtr  = CachedPtr(3, diffuseAlbedoRT);
         IntPtr specularAlbedoPtr = CachedPtr(4, specularAlbedoRT);
         IntPtr specGuidePtr      = CachedPtr(5, specGuideRT);
+        IntPtr fogPtr            = CachedPtr(18, fogRT);
 
         IntPtr baseColorPtr     = CachedPtr(6, baseColorArr);
         IntPtr metallicRoughPtr = CachedPtr(7, metallicRoughArr);
@@ -228,7 +266,8 @@ public static class NativeBridge
             VPT_PrepareDispatch(outputPtr, gbuf0Ptr, gbuf1Ptr,
                 diffuseAlbedoPtr, specularAlbedoPtr, specGuidePtr,
                 baseColorPtr, metallicRoughPtr, normalPtr, emissivePtr,
-                width, height, camPtr, lightCount, samplesPerPixel);
+                width, height, camPtr, lightCount, samplesPerPixel,
+                fogPtr, fogWidth, fogHeight);
         }
         finally
         {
@@ -529,6 +568,21 @@ public static class NativeBridge
         public int   instanceCount;
     }
 
+    /// <summary>
+    /// 雾盒（48B，与 vpt_types.h VPT_FogBox / shader StructuredBuffer&lt;VPT_FogBox&gt; 一致）。
+    /// 用 Vector4 而不是 float[]，避免 Marshal 时的托管数组开销（每帧上传）。
+    ///   mn     : xyz = 世界 AABB min, w = sigmaT (1/m)
+    ///   mx     : xyz = 世界 AABB max, w = g（HG 非对称因子）
+    ///   albedo : rgb = 单次散射反照率（σs = σt·albedo）, w = 预留
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VPT_FogBox
+    {
+        public Vector4 mn;
+        public Vector4 mx;
+        public Vector4 albedo;
+    }
+
     /// <summary>相机数据（P/Invoke 传输用）</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct VPT_CameraData
@@ -551,6 +605,28 @@ public static class NativeBridge
         public float pad;
         public float envIntensity;
         public float envRotation;
+        /// <summary>体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写）, w=maxLights</summary>
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+        public float[] fogParams;
+        /// <summary>体积雾 marching 参数：x=stepSize（米），yzw=预留</summary>
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+        public float[] fogParams2;
+    }
+
+    /// <summary>
+    /// 跨语言结构尺寸自检（与 C++ 侧 static_assert 一一对应）。
+    /// 布局漂移会让 native 侧读到错位的数据（雾盒全错 / 相机全错），
+    /// 而症状通常是「画面看起来只是有点不对」，所以宁可启动就报错。
+    /// </summary>
+    static NativeBridge()
+    {
+        int fogBoxSize = Marshal.SizeOf<VPT_FogBox>();
+        if (fogBoxSize != 48)
+            Debug.LogError($"[NativeBridge] VPT_FogBox size {fogBoxSize} != 48 — C#/C++ 布局不一致！");
+
+        int camSize = Marshal.SizeOf<VPT_CameraData>();
+        if (camSize != 224)
+            Debug.LogError($"[NativeBridge] VPT_CameraData size {camSize} != 224 — C#/C++ 布局不一致！");
     }
 
     // ── 便捷方法: 场景数据推送 ──────────────────────────

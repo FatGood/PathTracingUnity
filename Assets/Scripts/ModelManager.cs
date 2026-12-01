@@ -329,6 +329,12 @@ public class ModelManager : MonoBehaviour
         foreach (MeshFilter mf in filters)
         {
             if (mf == null) continue;
+
+            // 雾盒体：只用来提供世界 AABB，它的 mesh 不进 BLAS/TLAS。
+            // 否则那个面片会变成一堵实心墙，挡住 traceShadowTransmission（光柱整片消失），
+            // 并且自己还会被 PT 着色、在画面里多出一块东西（方案 §5.7.3）。
+            if (PtFogBox.IsFogVolume(mf.transform)) continue;
+
             Mesh mesh = mf.sharedMesh;
             if (mesh == null) mesh = mf.mesh;
             if (mesh == null) continue;
@@ -408,6 +414,10 @@ public class ModelManager : MonoBehaviour
         foreach (SkinnedMeshRenderer smr in FindObjectsOfType<SkinnedMeshRenderer>())
         {
             if (smr == null) continue;
+
+            // 同上：雾盒体（或其子物体）的蒙皮网格也不参与路径追踪
+            if (PtFogBox.IsFogVolume(smr.transform)) continue;
+
             Mesh mesh = smr.sharedMesh;
             if (mesh == null) continue;
 

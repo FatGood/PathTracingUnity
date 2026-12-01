@@ -157,16 +157,18 @@ bool CreateBindingTable(VkDevice device, VkPhysicalDevice gpu, VkPipeline pipeli
 
     // stride：每条记录的最小跨度（句柄大小按 handleAlignment 上取整）
     const uint32_t stride = AlignUp(handleSize, handleAlignment);
-    // raygen 只有 1 条记录，且规范要求它的 stride 与 size 都是 baseAlignment 对齐
+    // raygen 有 2 条记录（rgenMain + fogRgen），且规范要求它的 stride 与 size
+    // 都是 baseAlignment 对齐。
     const uint32_t raygenStride = AlignUp(stride, baseAlignment);
 
+    const uint32_t raygenCount = kRaygenRecordCount;  // kRaygenRecordMain + kRaygenRecordFog
     const uint32_t missCount = 2;   // rmissMain / rmissShadow
     const uint32_t hitCount  = 2;   // group0 主路径 / group1 阴影
     const uint32_t callableCount = 0;
 
     // 每个 region 的起点与大小都按 baseAlignment 对齐（避免驱动对 "region 必须是
     // baseAlignment 倍数" 的实现差异；region 内部记录仍按 stride 排布）
-    const VkDeviceSize raygenRegionSize   = raygenStride;
+    const VkDeviceSize raygenRegionSize   = AlignUp((uint32_t)(raygenStride * raygenCount), baseAlignment);
     const VkDeviceSize missRegionSize     = AlignUp((uint32_t)(stride * missCount), baseAlignment);
     const VkDeviceSize hitRegionSize      = AlignUp((uint32_t)(stride * hitCount), baseAlignment);
     const VkDeviceSize callableRegionSize = 0;
@@ -246,7 +248,7 @@ bool CreateBindingTable(VkDevice device, VkPhysicalDevice gpu, VkPipeline pipeli
     }
     out.size = totalSize;
 
-    // ── 2. 取 5 个 group 句柄 ──
+    // ── 2. 取全部 group 句柄（kGroupCount = 6：2 raygen + 2 miss + 2 hit）──
     const uint32_t groupCount = kGroupCount;
     const uint32_t handleBytes = groupCount * handleSize;
     std::vector<uint8_t> handles(handleBytes, 0);
@@ -274,7 +276,8 @@ bool CreateBindingTable(VkDevice device, VkPhysicalDevice gpu, VkPipeline pipeli
         memcpy(dst, handles.data() + (size_t)groupIndex * handleSize, handleSize);
     };
 
-    copyRecord(raygenOffset, 0, raygenStride, kGroupRaygen);
+    copyRecord(raygenOffset, kRaygenRecordMain, raygenStride, kGroupRaygen);
+    copyRecord(raygenOffset, kRaygenRecordFog,  raygenStride, kGroupFogRaygen);
     copyRecord(missOffset,   0, stride,       kGroupMissMain);
     copyRecord(missOffset,   1, stride,       kGroupMissShadow);
     copyRecord(hitOffset,    0, stride,       kGroupHitMain);

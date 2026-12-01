@@ -21,6 +21,26 @@ namespace URPPT.Rendering
         /// <summary>可选，渲染分辨率：normal.xyz + roughness。</summary>
         public RenderTexture GBuffer1;
 
+        /// <summary>
+        /// 可选，输出分辨率：体积雾合成层，rgb = 单次散射 S，a = 透射 T。
+        /// 由 native 的 fogRgen 每帧无条件写出（无雾时整图 (0,0,0,1)），
+        /// 所以合成 pass 一直在链上，靠**数据**保证恒等性（方案 §5.4）。
+        /// </summary>
+        public RenderTexture Fog;
+
+        /// <summary>
+        /// 雾调试图模式（0=关 / 1=T / 2=S / 3=盒 mask / 4=仅可见性）。
+        /// 非 0 时 FogComposite 直接把调试值铺到画面上，用于验收。
+        /// </summary>
+        public int FogDebugMode;
+
+        /// <summary>
+        /// 雾图本帧是否可信。false 时 FogComposite 直接透传颜色（不乘 T、不加 S）：
+        /// 新建的 RT 内容未定义，alpha=0 会把整屏乘黑；native 每帧都会写雾图，
+        /// 所以只有「刚重建 RT / native 跳过 dispatch」的头几帧需要透传。
+        /// </summary>
+        public bool FogValid;
+
         public Matrix4x4 View;
         public Matrix4x4 Proj;
         public Matrix4x4 PrevViewProj;

@@ -80,18 +80,22 @@ MonoBehaviour:
   m_Name: PathTraceRendererFeature
   m_EditorClassIdentifier: 
   m_Active: 1
-  postGraphSettings: {fileID: 11400000, guid: beadb91cd42e47c0ab62e5717e8cb4a2, type: 2}
   onlyGameCamera: 1
   motionVectorShader: {fileID: 7200000, guid: b7f0d0256d3797a44bb3711ac875d1a7, type: 3}
   outputFormat: 2
   groupXY: 8
-  maxDepth: 8
+  maxDepth: 32
   samplesPerPixel: 1
   ambientColor: {r: 0.019607844, g: 0.019607844, b: 0.019607844, a: 1}
-  hdrEnvironment: {fileID: 2800000, guid: 711a794c83d974b41907a483eac6ea58, type: 3}
+  hdrEnvironment: {fileID: 2800000, guid: 835de5cc79ea58e4bbd6eb3977eb3ee8, type: 3}
   envIntensity: 1
   envRotation: 0
+  fogEnabled: 1
+  fogDebugMode: 0
+  fogMaxLights: 4
+  fogStepSize: 0.25
   dlssEnabled: 1
   dlssQualityMode: 1
-  logGpuTiming: 1
+  postGraphSettings: {fileID: 11400000, guid: beadb91cd42e47c0ab62e5717e8cb4a2, type: 2}
+  logGpuTiming: 0
   gpuTimingLogInterval: 60

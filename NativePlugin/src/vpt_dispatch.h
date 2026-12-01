@@ -15,7 +15,7 @@ namespace VPTDispatch {
     // 早期的直连路径 DispatchPathTrace（自建 cb + vkQueueSubmit + vkQueueWaitIdle）
     // 已整体删除，导出符号 VPT_DispatchPathTrace 一并移除（§7.6 / §10⑦）。
 
-    /// Initialize PathTrace RT pipeline (19 bindings / 7 stages / 5 groups) + SBT
+    /// Initialize PathTrace RT pipeline (21 bindings / 8 stages / 6 groups) + SBT
     void InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu);
 
     /// Cleanup PathTrace pipeline resources (含 SBT，与 pipeline 同生共死)
@@ -43,13 +43,20 @@ namespace VPTDispatch {
 
     /// Phase 1: Prepare dispatch parameters (call from C# before IssuePluginEvent)
     /// specGuidePtr: RR specular guide（rgba16f，xyz=镜面射线方向, w=命中距离）
+    /// fogPtr / fogWidth / fogHeight（**追加在末尾**，见下）：体积雾图（rgba16f，rgb=S, a=T），
+    /// 尺寸 = fogWidth×fogHeight = 输出分辨率。放在参数表末尾是刻意的：旧 DLL + 新 C# 时
+    /// 多出来的 3 个参数会被忽略（退化成无雾），而不是让所有指针参数整体错位。
     void PrepareDispatch(
         void* outputPtr, void* gbuf0Ptr, void* gbuf1Ptr,
         void* diffuseAlbedoPtr, void* specularAlbedoPtr, void* specGuidePtr,
         void* baseColorPtr, void* metallicRoughPtr, void* normalPtr, void* emissivePtr,
         int32_t width, int32_t height,
         const VPT_CameraData& cameraData,
-        uint32_t lightCount, uint32_t samplesPerPixel);
+        uint32_t lightCount, uint32_t samplesPerPixel,
+        void* fogPtr, int32_t fogWidth, int32_t fogHeight);
+
+    /// 上传雾盒数组（每帧调用，必须在 PrepareDispatch 之前；内部 memcpy 到 mapped SSBO）
+    void UpdateFogBoxes(const VPT_FogBox* boxes, int32_t count);
 
     /// Phase 2: Unity rendering event callback (called during cmd buffer execution)
     /// Records path trace dispatch into Unity's VkCommandBuffer via CommandRecordingState

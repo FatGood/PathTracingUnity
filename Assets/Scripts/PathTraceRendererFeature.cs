@@ -71,6 +71,23 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     [Tooltip("HDR 环境贴图绕 Y 轴旋转角度（0-360）")]
     [Range(0f, 360f)] public float envRotation = 0f;
 
+    [Header("体积雾（AABB 雾盒合成层）")]
+    [Tooltip("体积雾总开关。雾 pass 每帧无条件执行，关闭时雾图整张写 (0,0,0,1)，\n" +
+             "合成公式 C·T+S 退化为恒等 —— 所以关雾是逐像素等价的，不会读到上一帧的雾。\n" +
+             "雾盒本体在场景里的 PtFogBox 组件上（σt/albedo/g/范围），不在这里。")]
+    public bool fogEnabled = true;
+
+    [Tooltip("雾调试图：0=正常合成 / 1=显示 T / 2=显示 S / 3=盒 mask / 4=仅可见性。\n" +
+             "非 0 时后置段的雾合成 pass 会把调试值直接铺到画面上。")]
+    [Range(0, 4)] public int fogDebugMode = 0;
+
+    [Tooltip("最多对多少盏灯计算散射（每灯 1 条可见性射线）。0 = 不算任何灯（只剩纯吸收）。")]
+    [Range(0, 8)] public int fogMaxLights = 4;
+
+    [Tooltip("散射的步进距离（米）。可见性 / 玻璃颜色沿视线按这个步长采样，每步打 1 条阴影射线。\n" +
+             "0.2~0.5 = 常规；0.05~0.1 = 影子/彩窗纹理更细腻但代价线性上升（步数 ≈ 段长/步长）。")]
+    [Min(0.005f)] public float fogStepSize = 0.25f;
+
     private bool _envMapPushed = false;
     /// <summary>本 Play 会话是否已打印过 PT 配置（只打印一次，避免刷屏）。</summary>
     private bool _loggedConfig = false;
@@ -310,6 +327,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
     private RenderTexture _diffuseAlbedoRT;   // 低分辨率 ARGBHalf，albedo*(1-metallic)
     private RenderTexture _specularAlbedoRT;  // 低分辨率 ARGBHalf，EnvBRDFApprox(F0, roughness², NoV)
     private RenderTexture _specGuideRT;       // 低分辨率 ARGBHalf，RR specular guide（xyz=镜面方向, w=命中距离）
+    // ── 体积雾合成层（固定输出分辨率，与 DLSS 开关无关；native binding 19 必须始终有效）──
+    private RenderTexture _fogRT;             // 输出分辨率 ARGBHalf，rgb=S(散射), a=T(透射)
 
     // ── DLSS 专用 RT ──
     private RenderTexture _motionVectorRT;    // 低分辨率 RGFloat（运动矢量）
@@ -318,6 +337,15 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
     private int _cachedW = -1;
     private int _cachedH = -1;
+
+    /// <summary>
+    /// 雾图在「重建后的第几帧」才可信。新创建的 RenderTexture 内容是未定义的（实测为 0），
+    /// 而 alpha=0 会让合成把整屏乘黑；native 在场景重建那一帧又会跳过 dispatch。
+    /// 所以重建后的头几帧让 FogComposite 透传（不乘不增），等 native 写过再接上。
+    /// 8 帧 ≈ 130 ms，肉眼不可见，远小于「万一多跳几帧」的风险窗口。
+    /// </summary>
+    private const int FogWarmupFrames = 8;
+    private int _fogValidFromFrame;
 
     private bool _hasPrev;         // 是否已渲染过上一帧（DLSS reset 标志）
     private bool _warnedNoMotionVector;  // motionVectorShader 缺失只告警一次
@@ -502,6 +530,13 @@ public class PathTraceRenderPass : ScriptableRenderPass
         int lightCount = (LightManager.Instance != null && LightManager.Instance.Lights != null)
             ? LightManager.Instance.Lights.Length : 0;
 
+        // ── 体积雾：收集 + 每帧上传雾盒数组 ──
+        // 必须在 PrepareDispatch 之前（同一帧、同一函数内）：native 的 PrepareDispatch 会把
+        // 「本帧实际上传的盒数」写进 UBO 的 fogParams.z，shader 的循环上界以它为准。
+        // 不用 LateUpdate：SRP 下执行顺序不保证（方案 §5.7.4）。
+        VptTrace.Stage("Execute:FogBoxUpload");
+        FogBoxManager.RefreshAndUpload();
+
         CommandBuffer cmd = CommandBufferPool.Get("PathTrace");
 
         RTHandle colorTarget = Renderer.cameraColorTargetHandle;
@@ -533,7 +568,26 @@ public class PathTraceRenderPass : ScriptableRenderPass
             },
             pad = 0f,
             envIntensity = _feature.envIntensity,
-            envRotation = _feature.envRotation * Mathf.Deg2Rad
+            envRotation = _feature.envRotation * Mathf.Deg2Rad,
+            // 体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写为实际上传数量）,
+            // w=fogMaxLights。盒参数在 PtFogBox 组件上，不在这里。
+            fogParams = new float[]
+            {
+                _feature.fogEnabled ? 1f : 0f,
+                _feature.fogDebugMode,
+                FogBoxManager.Instance != null ? FogBoxManager.Instance.UploadedCount : 0,
+                Mathf.Max(0, _feature.fogMaxLights)
+            },
+            // marching 参数：x=步长(米)。y/z 留给「步长调度」类优化，当前必须是中性值
+            // （y=1.0 表示等步长，z=0 表示不按光深截断）—— A+C 两项优化实测观感不佳已回退，
+            // 详见 doc §14.6。保留 y/z 的传参路径，是为了将来换方案时不用再改 UBO 布局。
+            fogParams2 = new float[]
+            {
+                Mathf.Max(0.005f, _feature.fogStepSize),
+                1f,   // 增长比：1 = 等步长
+                0f,   // τ 截断：0 = 不截断
+                0f
+            }
         };
 
         // Plan B: 两阶段 dispatch（消除 vkQueueWaitIdle）
@@ -542,12 +596,12 @@ public class PathTraceRenderPass : ScriptableRenderPass
         TextureArrayManager texArr = mm.TextureArrays;
         VptTrace.Stage("Execute:PrepareDispatch");
         IntPtr callbackPtr = NativeBridge.PrepareDispatch(_outputRT, _gbuffer0, _gbuffer1,
-            _diffuseAlbedoRT, _specularAlbedoRT, _specGuideRT,
+            _diffuseAlbedoRT, _specularAlbedoRT, _specGuideRT, _fogRT,
             texArr != null ? texArr.BaseColorArray : null,
             texArr != null ? texArr.MetallicSmoothArray : null,
             texArr != null ? texArr.NormalArray : null,
             texArr != null ? texArr.EmissiveArray : null,
-            w, h, ref camData,
+            w, h, _fogRT.width, _fogRT.height, ref camData,
             lightCount, Mathf.Max(1, _feature.samplesPerPixel));
         cmd.IssuePluginEvent(callbackPtr, NativeBridge.EventPathTrace);
 
@@ -600,12 +654,22 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // ══════════════════════════════════════════════════════════════
         //  阶段 3：后置段（v1: Tonemap）或直接上屏
         // ══════════════════════════════════════════════════════════════
+        // 雾图数值回读（S2+ 验收用）：按 F8 或 Editor 菜单 "URPPT/雾/回读雾图" 触发，单帧一次。
+        if (_fogRT != null && (s_FogDumpRequested || Input.GetKeyDown(KeyCode.F8)))
+        {
+            s_FogDumpRequested = false;
+            RecordFogDump(cmd);
+        }
+
         Present(cmd, context, camera, colorTarget,
                 useDlssOutput ? _dlssOutputRT : _outputRT, jitter);
 
         VptTrace.Stage("Execute:ExecuteCommandBuffer");
         context.ExecuteCommandBuffer(cmd);
         CommandBufferPool.Release(cmd);
+
+        // 回读必须在命令提交之后（否则读到的是上一帧的雾图）
+        ReadFogDumpIfReady();
 
         // ── GPU 分段计时：轮询 native 侧结果（结果比当前帧晚 1~2 帧）──
         if (_feature.logGpuTiming)
@@ -617,6 +681,155 @@ public class PathTraceRenderPass : ScriptableRenderPass
         _hasPrev = true;
 
         VptTrace.Stage("idle");
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  雾图数值回读（验收工具）
+    //
+    //  为什么需要：S2/S3/S4 的验收判据都是**数值**的（`T=exp(-σt·L)` 误差 ≤1%、
+    //  σs 加倍亮度加倍…），Game 视图肉眼判断不了。这里把雾图 blit 到一张 ARGBFloat
+    //  临时 RT（保留半精度原值），下一帧回读后把统计量打到 Console。
+    //  触发：Play 中按 F8（Game 视图有焦点），或 Editor 菜单 "URPPT/雾/回读雾图"。
+    //  代价：一次性 GPU 同步 + 一次 CPU 回读（~0.6M 像素），只在触发的那一帧发生。
+    // ══════════════════════════════════════════════════════════════
+
+    private static bool s_FogDumpRequested;
+    private bool _fogDumpWaiting;
+    private RenderTexture _fogDumpRT;
+
+    /// <summary>请求回读一帧雾图（下一帧执行，结果打到 Console）。</summary>
+    public static void RequestFogDump() => s_FogDumpRequested = true;
+
+    private void RecordFogDump(CommandBuffer cmd)
+    {
+        if (_fogDumpWaiting || _fogRT == null)
+            return;
+
+        if (_fogDumpRT == null || _fogDumpRT.width != _fogRT.width || _fogDumpRT.height != _fogRT.height)
+        {
+            Release(ref _fogDumpRT);
+            _fogDumpRT = NewRT(_fogRT.width, _fogRT.height, RenderTextureFormat.ARGBFloat, FilterMode.Point);
+        }
+
+        cmd.Blit(_fogRT, _fogDumpRT);
+        _fogDumpWaiting = true;
+    }
+
+    private void ReadFogDumpIfReady()
+    {
+        if (!_fogDumpWaiting || _fogDumpRT == null)
+            return;
+        _fogDumpWaiting = false;
+
+        int w = _fogDumpRT.width;
+        int h = _fogDumpRT.height;
+
+        var prevActive = RenderTexture.active;
+        Texture2D tex = null;
+        try
+        {
+            RenderTexture.active = _fogDumpRT;
+            tex = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            tex.Apply(false);
+
+            Color[] px = tex.GetPixels();
+
+            float minT = float.MaxValue, maxT = float.MinValue, sumT = 0f, maxS = 0f, sumS = 0f;
+            int eqOne = 0, ltOne = 0;
+            for (int i = 0; i < px.Length; i++)
+            {
+                float t = px[i].a;
+                if (t < minT) minT = t;
+                if (t > maxT) maxT = t;
+                sumT += t;
+                float s = Mathf.Max(px[i].r, Mathf.Max(px[i].g, px[i].b));
+                if (s > maxS) maxS = s;
+                sumS += s;
+                if (t >= 1f - 1e-5f) eqOne++; else ltOne++;
+            }
+            float meanT = sumT / Mathf.Max(1, px.Length);
+            float meanS = sumS / Mathf.Max(1, px.Length);
+
+            // 中心像素 + 中心行 5 个采样点（看单调性/手算校验用）
+            int cy = Mathf.Clamp(h / 2, 0, h - 1);
+            int cx = Mathf.Clamp(w / 2, 0, w - 1);
+            float centerT = px[cy * w + cx].a;
+            Color centerPx = px[cy * w + cx];
+            float centerS = Mathf.Max(centerPx.r, Mathf.Max(centerPx.g, centerPx.b));
+
+            var sb = new System.Text.StringBuilder(320);
+            sb.Append("[FogDump] ").Append(w).Append('x').Append(h).Append(" | T min=")
+              .Append(minT.ToString("F5")).Append(" max=").Append(maxT.ToString("F5"))
+              .Append(" mean=").Append(meanT.ToString("F5"))
+              .Append(" | T==1: ").Append(eqOne).Append(" px, T<1: ").Append(ltOne).Append(" px")
+              .Append("\n[FogDump] S max=").Append(maxS.ToString("F6"))
+              .Append(" mean=").Append(meanS.ToString("F6"))
+              .Append(" | center T=").Append(centerT.ToString("F5"))
+              .Append(" center S=").Append(centerS.ToString("F6"))
+              .Append(" center rgb=(").Append(centerPx.r.ToString("F4")).Append(", ")
+              .Append(centerPx.g.ToString("F4")).Append(", ")
+              .Append(centerPx.b.ToString("F4")).Append(')');
+            sb.Append("\n[FogDump] 中心行 T(u=.1/.3/.5/.7/.9)=");
+            for (int k = 0; k < 5; k++)
+            {
+                int x = Mathf.Clamp((int)((k + 0.5f) / 5f * w), 0, w - 1);
+                if (k > 0) sb.Append(", ");
+                sb.Append(px[cy * w + x].a.ToString("F5"));
+            }
+
+            // ── 边缘锐利度：相邻像素 T 的最大跳变 ──
+            // 判据：解析裁边的最大跳变量级 ≈ σt × (每像素对应的米数)，且**不会**出现
+            // 「一个像素里跳 0.3~0.8」这种阶梯（那是低分辨率 marching / 上采样的典型症状）。
+            // 注意：雾盒的 T 在盒轮廓处本来就是**连续**的（L→0 ⇒ T→1），
+            // 所以指望看到「白→黑」的硬台阶是错的；要验的是「没有任何模糊/阶梯」。
+            float maxStep = 0f;
+            int stepX = -1, stepY = -1;
+            bool stepHorizontal = true;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    float t = px[row + x].a;
+                    if (x + 1 < w)
+                    {
+                        float d = Mathf.Abs(px[row + x + 1].a - t);
+                        if (d > maxStep) { maxStep = d; stepX = x; stepY = y; stepHorizontal = true; }
+                    }
+                    if (y + 1 < h)
+                    {
+                        float d = Mathf.Abs(px[row + x + w].a - t);
+                        if (d > maxStep) { maxStep = d; stepX = x; stepY = y; stepHorizontal = false; }
+                    }
+                }
+            }
+            sb.Append("\n[FogDump] max|ΔT|=").Append(maxStep.ToString("F5"))
+              .Append(" @(").Append(stepX).Append(',').Append(stepY).Append(')')
+              .Append(stepHorizontal ? " 横向" : " 纵向")
+              .Append(" | 中心行 16 点剖面: ");
+            for (int k = 0; k < 16; k++)
+            {
+                int x = Mathf.Clamp((int)((k + 0.5f) / 16f * w), 0, w - 1);
+                if (k > 0) sb.Append(' ');
+                sb.Append(px[cy * w + x].a.ToString("F3"));
+            }
+
+            Debug.Log(sb.ToString());
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[FogDump] 回读失败：" + e.Message);
+        }
+        finally
+        {
+            RenderTexture.active = prevActive;
+            if (tex != null)
+            {
+                if (Application.isPlaying) UnityEngine.Object.Destroy(tex);
+                else UnityEngine.Object.DestroyImmediate(tex);
+            }
+        }
     }
 
     /// <summary>
@@ -710,6 +923,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         {
             Color = source,
             Depth = null,                 // 将来 native 出深度时填
+            Fog = _fogRT,                 // 体积雾合成层（输出分辨率，rgb=S, a=T）
             GBuffer0 = _gbuffer0,
             GBuffer1 = _gbuffer1,
             View = camera.worldToCameraMatrix,
@@ -717,9 +931,23 @@ public class PathTraceRenderPass : ScriptableRenderPass
             PrevViewProj = _prevProj * _prevView,
             Jitter = jitter,
             FrameIndex = Time.frameCount,
+            FogDebugMode = _feature.fogEnabled ? _feature.fogDebugMode : 0,
+            FogValid = Time.frameCount >= _fogValidFromFrame,
         };
 
         VptTrace.Stage("Execute:PostGraph");
+        if (!_loggedFog)
+        {
+            // Console 直接可见的一次性标记：native 的 "[VPT] PathTrace RT pipeline initialized ..."
+            // 走 stderr，只会进 Editor.log / Logs/VPT-trace-native.log，Console 里搜不到。
+            // 这条是 C# 侧证据：雾图、合成 pass、全局参数都接上了。
+            _loggedFog = true;
+            Debug.Log($"[PathTrace] 体积雾合成层：fogRT={(_fogRT != null ? _fogRT.width + "x" + _fogRT.height : "null")}, " +
+                      $"enabled={_feature.fogEnabled}, debugMode={_feature.fogDebugMode}, " +
+                      $"maxLights={_feature.fogMaxLights}, 雾盒={FogBoxManager.Instance?.UploadedCount ?? 0}, " +
+                      $"后置段={PostGraphConfig.Enabled}");
+        }
+
         if (!_postGraph.Execute(cmd, context, camera, inputs, colorTarget))
         {
             VptTrace.Stage("Execute:BlitDirectFallback");
@@ -727,9 +955,13 @@ public class PathTraceRenderPass : ScriptableRenderPass
         }
         else if (!_loggedPostChain)
         {
-            // 拓扑要到第一次 Execute 才编译出来，这里才是能打出资源/pass 清单的时机
+            // 拓扑要到第一次 Execute 才编译出来，这里才是能打出资源/pass 清单的时机。
+            // 同时写 Console（Debug.Log）与 VptTrace：Console 里能直接看到链上到底有几个 pass
+            // （验收雾合成是否真的在链上，比翻 Editor.log 快）。
             _loggedPostChain = true;
-            VptTrace.Line(_postGraph.DumpChain());
+            string chain = _postGraph.DumpChain();
+            VptTrace.Line(chain);
+            Debug.Log(chain);
         }
     }
 
@@ -757,6 +989,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
             _postGraphMaterials.Tonemap = CreatePostMaterial("Hidden/URPPT/PostTonemap", "tonemap");
         if (_postGraphMaterials.Bloom == null)
             _postGraphMaterials.Bloom = CreatePostMaterial("Hidden/URPPT/PostBloom", "bloom");
+        if (_postGraphMaterials.FogComposite == null)
+            _postGraphMaterials.FogComposite = CreatePostMaterial("Hidden/URPPT/PostFogComposite", "fog composite");
 
         // 两个 shader 都找不到：图无法产出画面，退回旧的直接 Blit。
         if (_postGraphMaterials.Tonemap == null && _postGraphMaterials.Bloom == null)
@@ -806,6 +1040,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
         DestroyPostMaterial(ref _postGraphMaterials.Tonemap);
         DestroyPostMaterial(ref _postGraphMaterials.Bloom);
+        DestroyPostMaterial(ref _postGraphMaterials.FogComposite);
 
         if (_gpuPinned.IsAllocated)
             _gpuPinned.Free();
@@ -847,6 +1082,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
     private PostGraphSettings _settings;
     private bool _warnedMissingPostShader;
     private bool _loggedPostChain;
+    private bool _loggedFog;
 
     private static void DestroyPostMaterial(ref Material material)
     {
@@ -895,6 +1131,12 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // RR specular guide：同样无条件创建 —— PT shader 的 binding 18 描述符必须始终有效，
         // 即使 DLSS 关闭也不能为 null（与上面两张 albedo 图同样的理由）。
         _specGuideRT = NewRT(w, h, RenderTextureFormat.ARGBHalf);
+        // ── 体积雾（输出分辨率，Bilinear，UAV）──
+        // 固定按**输出分辨率**创建：雾是 RR 之后的全分辨率解析合成层，没有上采样（方案 §4.7）。
+        // 无条件创建：native binding 19 的 descriptor 必须始终有效，即使关雾也不能为 null。
+        _fogRT = NewRT(outW, outH, RenderTextureFormat.ARGBHalf, FilterMode.Bilinear);
+        // 新 RT 内容未定义（实测 0）→ 合成前几帧先透传，避免开局闪黑（见 FogWarmupFrames）
+        _fogValidFromFrame = Time.frameCount + FogWarmupFrames;
 
         // ── DLSS 专用 RT ──
         if (_feature.dlssEnabled)
@@ -937,6 +1179,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
         Release(ref _diffuseAlbedoRT);
         Release(ref _specularAlbedoRT);
         Release(ref _specGuideRT);
+        Release(ref _fogRT);
+        Release(ref _fogDumpRT);
         // ── DLSS ──
         Release(ref _motionVectorRT);
         Release(ref _linearDepthRT);

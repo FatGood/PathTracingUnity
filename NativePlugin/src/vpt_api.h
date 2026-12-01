@@ -70,13 +70,22 @@ extern "C" {
 
     /// Phase 1: 准备路径追踪 dispatch（在 IssuePluginEvent 之前调用）
     /// 访问 Unity 纹理、填充 UBO、更新描述符集，不提交命令缓冲
+    /// fogPtr/fogWidth/fogHeight **追加在参数表末尾**：旧 DLL + 新 C# 时这些参数被忽略
+    /// （退化成无雾），不会让前面的指针参数整体错位。
+    /// fogPtr: 体积雾图（rgba16f，rgb=S/a=T），fogWidth×fogHeight = 输出分辨率
     UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_PrepareDispatch(
         void* outputPtr, void* gbuf0Ptr, void* gbuf1Ptr,
         void* diffuseAlbedoPtr, void* specularAlbedoPtr, void* specGuidePtr,
         void* baseColorPtr, void* metallicRoughPtr, void* normalPtr, void* emissivePtr,
         int32_t width, int32_t height,
         const VPT_CameraData* cameraData,
-        int32_t lightCount, int32_t samplesPerPixel);
+        int32_t lightCount, int32_t samplesPerPixel,
+        void* fogPtr, int32_t fogWidth, int32_t fogHeight);
+
+    /// 每帧上传雾盒数组（须在 VPT_PrepareDispatch 之前调用）
+    /// boxes: VPT_FogBox 数组（48B/元素）；count: 盒数（> VPT_MAX_FOG_BOXES 时截断）
+    UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_UpdateFogBoxes(
+        const VPT_FogBox* boxes, int32_t count);
 
     /// Phase 2: Unity 渲染事件回调（由 IssuePluginEvent 在命令缓冲执行期间触发）
     /// 通过 CommandRecordingState 获取 Unity 的 VkCommandBuffer，录制 dispatch

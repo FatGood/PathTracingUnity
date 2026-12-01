@@ -82,6 +82,22 @@ struct VPT_Light
 };
 static_assert(sizeof(VPT_Light) == 32, "VPT_Light must be 32 bytes");
 
+/// 雾盒（48B，与 C# FogBox 一致；shader 侧是 StructuredBuffer<VPT_FogBox>）
+///   mn     : xyz = 世界 AABB min, w = sigmaT (1/m)
+///   mx     : xyz = 世界 AABB max, w = g（HG 非对称因子）
+///   albedo : rgb = 单次散射反照率（σs = σt·albedo）, w = 预留（falloff / flags）
+struct VPT_FogBox
+{
+    float    mn[4];       // 16B
+    float    mx[4];       // 16B
+    float    albedo[4];   // 16B
+    // 合计 48B
+};
+static_assert(sizeof(VPT_FogBox) == 48, "VPT_FogBox must be 48 bytes");
+
+/// 雾盒数量上限（C# FogBoxManager.MaxFogBoxes / shader MAX_FOG_BOXES 必须一致）
+constexpr int32_t VPT_MAX_FOG_BOXES = 16;
+
 #pragma pack(pop)
 
 // ═══════════════════════════════════════════════════════════
@@ -132,7 +148,16 @@ struct VPT_CameraData
     float    pad;             // 对齐填充
     float    envIntensity;    // HDR 环境光强度倍率
     float    envRotation;     // HDR 环境贴图绕 Y 轴旋转（弧度）
+    // ── 体积雾全局参数（1×vec4，208B ~ 224B）──
+    //   x = fogEnabled, y = debugMode, z = fogBoxCount, w = fogMaxLights
+    // 注意：z 由 native 侧按「本帧实际已上传的盒数」覆写（见 PrepareDispatch），
+    //       避免 C# 与 SSBO 内容出现两个真相来源。
+    float    fogParams[4];
+    // ── 体积雾 marching 参数（1×vec4，224B ~ 240B）──
+    //   x = fogStepSize（米），yzw = 预留
+    float    fogParams2[4];
 };
+static_assert(sizeof(VPT_CameraData) == 224, "VPT_CameraData must be 224 bytes");
 
 // ═══════════════════════════════════════════════════════════
 //  场景更新参数（VPT_UpdateScene 的打包形式）

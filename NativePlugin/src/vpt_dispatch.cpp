@@ -20,6 +20,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstddef>
 #include <vector>
 #include <atomic>
 
@@ -40,6 +41,13 @@ static VkDescriptorSet s_PathDescSet    = VK_NULL_HANDLE;   // 本帧这一套�
 static VkBuffer      s_PathUBOBuffer  = VK_NULL_HANDLE;
 static VkDeviceMemory s_PathUBOMemory  = VK_NULL_HANDLE;
 static void*          s_PathUBOMapped  = nullptr;
+// ── 雾盒数组（binding 20）：HOST_VISIBLE|COHERENT + 永久 map，定长 VPT_MAX_FOG_BOXES ──
+// 与 UBO 同一套假设（单缓冲 + 4 套描述符环）：盒数据最多滞后 1~3 帧。
+// 不走 VPT_SceneUpdate —— 那条路只在场景构建时上传一次，而雾盒要每帧能动（方案 §5.7.4）。
+static VkBuffer       s_FogBoxBuffer   = VK_NULL_HANDLE;
+static VkDeviceMemory s_FogBoxMemory   = VK_NULL_HANDLE;
+static void*          s_FogBoxMapped   = nullptr;
+static uint32_t       s_FogBoxCount    = 0;    // 本帧实际有效的盒数（写进 UBO fogParams.z）
 static VPTRt::BindingTable s_PathSbt;          // 与 pipeline 同生共死
 static bool s_PathReady = false;
 // 创建失败后不再每帧重试（方案 P3.4）：失败是确定性的（扩展缺失/驱动拒绝链接），
@@ -47,7 +55,10 @@ static bool s_PathReady = false;
 static bool s_PathInitFailed = false;
 static char s_PathInitError[256] = { 0 };
 
-// Cached ImageViews for 5 output textures (recreated when VkImage changes)
+// Cached ImageViews for the write-side output textures (recreated when VkImage changes)
+//
+// ⚠ 所有「按输出图数量遍历」的循环/数组**必须**用 kOutputViewCount，不要写字面量 6/7：
+//   历史上多处 `i<6` 是漏改的高发点（方案 §6 S1「常踩」）。
 struct ImageViewCache {
     VkImageView   view   = VK_NULL_HANDLE;
     VkImage       image  = VK_NULL_HANDLE;
@@ -57,7 +68,9 @@ struct ImageViewCache {
 };
 // [0]=output, [1]=gbuffer0, [2]=gbuffer1, [3]=diffuseAlbedo(RR), [4]=specularAlbedo(RR)
 // [5]=specGuide（RR specular ray direction + hit distance，zyx=方向, w=距离）
-static ImageViewCache s_OutputViews[6];
+// [6]=fog（体积雾合成层，rgb=S, a=T，输出分辨率）
+static constexpr int kOutputViewCount = 7;
+static ImageViewCache s_OutputViews[kOutputViewCount];
 
 // Cached ImageViews for 4 texture arrays (Phase 4)
 static ImageViewCache s_TexViews[4]; // [0]=baseColor, [1]=metallicRough, [2]=normal, [3]=emissive
@@ -118,14 +131,14 @@ static VkResult CreateHostBuffer(
 // （实测 Editor 下 5 张输出图每帧都变），于是每帧都要销毁/重建 view。
 // 这本身不是错误（PT 每帧整图覆写，旧内容丢弃无害），但值得知道发生频率，
 // 所以每 ~120 帧汇总打印一次，而不是每帧刷 5 行把 Editor.log 撑大。
-static uint32_t s_ViewRecreateCount[6] = { 0, 0, 0, 0, 0, 0 };
+static uint32_t s_ViewRecreateCount[kOutputViewCount] = { 0, 0, 0, 0, 0, 0, 0 };
 static uint32_t s_TexViewRecreateCount[4] = { 0, 0, 0, 0 };
 static uint32_t s_ViewStatsFrame = 0;
 static uint32_t s_ViewHotWindows = 0;   // 连续「每帧换图」的 120 帧窗口数（诊断用）
 
 // ═══════════════════════════════════════════════════════════
 //  PathTrace Camera UBO layout (matches GLSL std140 + row_major)
-//  208 bytes: viewInv + projInv + packed vec4s + light count + spp
+//  224 bytes: viewInv + projInv + packed vec4s + light count + spp + fogParams
 // ═══════════════════════════════════════════════════════════
 struct PathTraceCameraUBO
 {
@@ -139,15 +152,25 @@ struct PathTraceCameraUBO
     uint32_t samplesPerPixel;    // 4B
     float    envIntensity;       // 4B (HDR env intensity multiplier)
     float    envRotation;        // 4B (HDR env rotation in radians)
-    // Total: 208B
+    // 208B ~ 224B：体积雾全局参数（与 pt_common.slang CameraUBO 的 fogParams 对齐）
+    float    fogParams[4];       // x=enabled, y=debugMode, z=fogBoxCount, w=fogMaxLights
+    // 224B ~ 240B：体积雾 marching 参数
+    float    fogParams2[4];      // x=fogStepSize(米), yzw=预留
+    // Total: 240B
 };
+static_assert(sizeof(PathTraceCameraUBO) == 240, "PathTraceCameraUBO must be 240 bytes");
+static_assert(offsetof(PathTraceCameraUBO, fogParams) == 208,
+              "fogParams must start at offset 208 (std140 / shader side)");
+static_assert(offsetof(PathTraceCameraUBO, fogParams2) == 224,
+              "fogParams2 must start at offset 224 (std140 / shader side)");
+static_assert(sizeof(VPT_CameraData) == 224, "VPT_CameraData must be 224 bytes (fogParams + fogParams2 last)");
 
 // ═══════════════════════════════════════════════════════════
 //  PathTrace pipeline initialization (Phase 3)
-//  19 bindings: TLAS + 6 images + UBO + 6 SSBOs + 5 samplers + 1 env SSBO
+//  21 bindings: TLAS + 7 images + UBO + 7 SSBOs + 5 samplers + 1 env SSBO
 //
-//  后端 = VK_KHR_ray_tracing_pipeline：7 个 stage 共用一个 VkShaderModule
-//  （Slang 单模块，靠 pName 选入口），5 个 shader group，SBT 见 vpt_rt.cpp。
+//  后端 = VK_KHR_ray_tracing_pipeline：8 个 stage 共用一个 VkShaderModule
+//  （Slang 单模块，靠 pName 选入口），6 个 shader group，SBT 见 vpt_rt.cpp。
 // ═══════════════════════════════════════════════════════════
 
 // 描述符对所有 RT 阶段可见（先用并集保证正确；方案 P3.2）
@@ -188,9 +211,9 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         }
     }
 
-    // 1. Descriptor set layout: 19 bindings (16 original + 2 HDR env + 1 RR specular guide)
+    // 1. Descriptor set layout: 21 bindings (19 original + fog image + fog box SSBO)
     //    stageFlags = 全部 RT 阶段并集
-    VkDescriptorSetLayoutBinding bindings[19] = {};
+    VkDescriptorSetLayoutBinding bindings[21] = {};
     bindings[0].binding = 0; bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; bindings[0].descriptorCount = 1; bindings[0].stageFlags = kRtDescriptorStages;
     bindings[1].binding = 1; bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[1].descriptorCount = 1; bindings[1].stageFlags = kRtDescriptorStages;
     bindings[2].binding = 2; bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[2].descriptorCount = 1; bindings[2].stageFlags = kRtDescriptorStages;
@@ -213,9 +236,12 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     bindings[17].binding = 17; bindings[17].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[17].descriptorCount = 1; bindings[17].stageFlags = kRtDescriptorStages;
     // RR specular guide（pt_common.slang binding 18，rgba16f：xyz=镜面方向, w=命中距离）
     bindings[18].binding = 18; bindings[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[18].descriptorCount = 1; bindings[18].stageFlags = kRtDescriptorStages;
+    // 体积雾合成层（binding 19 = fog 图 rgba16f；binding 20 = 雾盒数组 SSBO）
+    bindings[19].binding = 19; bindings[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[19].descriptorCount = 1; bindings[19].stageFlags = kRtDescriptorStages;
+    bindings[20].binding = 20; bindings[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[20].descriptorCount = 1; bindings[20].stageFlags = kRtDescriptorStages;
 
     VkDescriptorSetLayoutCreateInfo dslCI{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dslCI.bindingCount = 19;
+    dslCI.bindingCount = 21;
     dslCI.pBindings    = bindings;
     VkResult res = vkCreateDescriptorSetLayout(device, &dslCI, nullptr, &s_PathDSLayout);
     if (res != VK_SUCCESS) { Fail("vkCreateDescriptorSetLayout", res); return; }
@@ -227,7 +253,7 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     res = vkCreatePipelineLayout(device, &plCI, nullptr, &s_PathPipeLayout);
     if (res != VK_SUCCESS) { Fail("vkCreatePipelineLayout", res); return; }
 
-    // 3. Shader module from embedded SPIR-V（一份模块，7 个 pName）
+    // 3. Shader module from embedded SPIR-V（一份模块，8 个 pName）
     VkShaderModuleCreateInfo smCI{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smCI.codeSize = g_PathTraceSpv_size;
     smCI.pCode    = g_PathTraceSpv;
@@ -235,9 +261,9 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     res = vkCreateShaderModule(device, &smCI, nullptr, &shaderModule);
     if (res != VK_SUCCESS) { Fail("vkCreateShaderModule(PT SPIR-V)", res); return; }
 
-    // 4. Ray tracing pipeline：7 stage / 5 group
+    // 4. Ray tracing pipeline：8 stage / 6 group
     //    group 顺序必须与 vpt_rt.cpp 的 kGroup* 常量一致。
-    enum StageIndex { eRaygen = 0, eMiss, eMissShadow, eClosestHit, eClosestHitShadow, eAnyHit, eAnyHitShadow, eStageCount };
+    enum StageIndex { eRaygen = 0, eRaygenFog, eMiss, eMissShadow, eClosestHit, eClosestHitShadow, eAnyHit, eAnyHitShadow, eStageCount };
     VkPipelineShaderStageCreateInfo stages[eStageCount] = {};
     for (int i = 0; i < eStageCount; i++)
     {
@@ -246,6 +272,8 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     }
     stages[eRaygen].stage           = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     stages[eRaygen].pName           = "rgenMain";
+    stages[eRaygenFog].stage        = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    stages[eRaygenFog].pName        = "fogRgen";
     stages[eMiss].stage             = VK_SHADER_STAGE_MISS_BIT_KHR;
     stages[eMiss].pName             = "rmissMain";
     stages[eMissShadow].stage       = VK_SHADER_STAGE_MISS_BIT_KHR;
@@ -268,9 +296,12 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         groups[i].anyHitShader       = VK_SHADER_UNUSED_KHR;
         groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
     }
-    // 0: raygen
+    // 0: raygen（主路径）
     groups[VPTRt::kGroupRaygen].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
     groups[VPTRt::kGroupRaygen].generalShader = eRaygen;
+    // 5: raygen（体积雾，独立第二次 TraceRays 用）
+    groups[VPTRt::kGroupFogRaygen].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+    groups[VPTRt::kGroupFogRaygen].generalShader = eRaygenFog;
     // 1/2: miss（主路径 / 阴影）
     groups[VPTRt::kGroupMissMain].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
     groups[VPTRt::kGroupMissMain].generalShader = eMiss;
@@ -314,9 +345,9 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 6. Descriptor pool + set（环形，kDescRingSize 套）
     VkDescriptorPoolSize poolSizes[5] = {};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; poolSizes[0].descriptorCount = 1 * kDescRingSize;
-    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[1].descriptorCount = 6 * kDescRingSize;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[1].descriptorCount = 7 * kDescRingSize;  // 6 图 + fog 图
     poolSizes[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             poolSizes[2].descriptorCount = 1 * kDescRingSize;
-    poolSizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 6 * kDescRingSize;  // 5 SSBOs + 1 EnvAccel
+    poolSizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 7 * kDescRingSize;  // 5 SSBOs + EnvAccel + 雾盒
     poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = 5 * kDescRingSize;  // 4 tex arrays + 1 HDR env
 
     VkDescriptorPoolCreateInfo dpCI{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -343,6 +374,14 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, s_PathUBOBuffer, s_PathUBOMemory, &s_PathUBOMapped);
     if (res != VK_SUCCESS) { Fail("UBO create", res); return; }
 
+    // 7.1 雾盒数组 SSBO（persistent, mapped；定长 = VPT_MAX_FOG_BOXES × 48B）
+    //     空数组也必须绑合法 buffer（不能绑 null，方案 §6 S1「常踩」）。
+    res = CreateHostBuffer(device, gpu, (VkDeviceSize)sizeof(VPT_FogBox) * VPT_MAX_FOG_BOXES,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, s_FogBoxBuffer, s_FogBoxMemory, &s_FogBoxMapped);
+    if (res != VK_SUCCESS) { Fail("fog box SSBO create", res); return; }
+    memset(s_FogBoxMapped, 0, (size_t)sizeof(VPT_FogBox) * VPT_MAX_FOG_BOXES);
+    s_FogBoxCount = 0;
+
     // 8. Texture sampler (shared, linear filtering + repeat wrap)
     VkSamplerCreateInfo samplerCI{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     samplerCI.magFilter = VK_FILTER_LINEAR;
@@ -360,7 +399,7 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 构建指纹：用于在 Unity Console 里确认「当前进程加载的是哪一版 DLL / 内嵌 SPV」。
     // 换 DLL 后没有重启 Unity 时，这里打印的仍然是旧值。
     fprintf(stderr,
-            "[VPT] PathTrace RT pipeline initialized (19 bindings, 7 stages, 5 groups). "
+            "[VPT] PathTrace RT pipeline initialized (21 bindings, 8 stages, 6 groups). "
             "shader SPV = %u bytes.\n",
             g_PathTraceSpv_size);
     fflush(stderr);
@@ -393,10 +432,10 @@ struct QueryThrottle
     uint32_t interval   = 1;         // 当前自适应间隔
 };
 
-static QueryThrottle s_OutThrottle[6];
+static QueryThrottle s_OutThrottle[kOutputViewCount];
 static QueryThrottle s_TexThrottle[4];
 // 诊断计数（每 120 帧汇总后清零）
-static uint32_t s_PtrChangeCount[6] = { 0, 0, 0, 0, 0, 0 };
+static uint32_t s_PtrChangeCount[kOutputViewCount] = { 0, 0, 0, 0, 0, 0, 0 };
 static uint32_t s_TexPtrChangeCount[4] = { 0, 0, 0, 0 };
 
 // 是否可以跳过本次 AccessTexture？
@@ -425,14 +464,15 @@ static void QueryUpdate(QueryThrottle& t, void* nativeTex, bool imageChanged)
 }
 
 // ═══════════════════════════════════════════════════════════
-//  6 张输出图的期望格式（与 shader 的 [[vk::image_format(...)]] 一一对应）
-static const VkFormat kOutputFormats[6] = {
+//  输出图的期望格式（与 shader 的 [[vk::image_format(...)]] 一一对应）
+static const VkFormat kOutputFormats[kOutputViewCount] = {
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 0 output
     VK_FORMAT_R32G32B32A32_SFLOAT,   // 1 gbufferPosDepth
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 2 gbufferNormalRough
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 3 diffuseAlbedo
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 4 specularAlbedo
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 5 specGuide (RR specular dir + dist)
+    VK_FORMAT_R16G16B16A16_SFLOAT,   // 6 fog (rgb=S, a=T)
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -493,9 +533,9 @@ static bool EnsureImageView(IUnityGraphicsVulkan* vulkan, VkDevice device,
         // 与 Unity RT 的实际格式不一致会写成垃圾/触发验证层报错。
         // 只在「格式变化」时打印一次（正常情况下每个 slot 一辈子只打一条）。
         {
-            static VkFormat s_LoggedFormat[6] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
-                                                  VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
-                                                  VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
+            static VkFormat s_LoggedFormat[kOutputViewCount] = {
+                VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
+                VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
             if (s_LoggedFormat[slot] != vkImg.format)
             {
                 s_LoggedFormat[slot] = vkImg.format;
@@ -611,6 +651,9 @@ static bool EnsureTextureArrayView(
 // Pending dispatch state (set by PrepareDispatch, consumed by RenderCallback)
 static int32_t  s_PendingWidth   = 0;
 static int32_t  s_PendingHeight  = 0;
+// 雾 pass 的 extent（输出分辨率；与上面 PT 的渲染分辨率不同）
+static int32_t  s_PendingFogWidth  = 0;
+static int32_t  s_PendingFogHeight = 0;
 static bool     s_DispatchPending = false;
 
 // ── 暂停状态（C# 重建场景前用来"关掉 PT 并等 GPU 空闲"）──
@@ -657,10 +700,13 @@ void VPTDispatch::PrepareDispatch(
     void* baseColorPtr, void* metallicRoughPtr, void* normalPtr, void* emissivePtr,
     int32_t width, int32_t height,
     const VPT_CameraData& cameraData,
-    uint32_t lightCount, uint32_t samplesPerPixel)
+    uint32_t lightCount, uint32_t samplesPerPixel,
+    void* fogPtr, int32_t fogWidth, int32_t fogHeight)
 {
     if (!s_PathReady || !outputPtr || !gbuf0Ptr || !gbuf1Ptr || !diffuseAlbedoPtr || !specularAlbedoPtr
-        || !specGuidePtr || width <= 0 || height <= 0)
+        || !specGuidePtr || !fogPtr || width <= 0 || height <= 0)
+        return;
+    if (fogWidth <= 0 || fogHeight <= 0)
         return;
 
     // 暂停期间（C# 正在重建场景/销毁贴图）不碰 Unity 纹理
@@ -673,7 +719,7 @@ void VPTDispatch::PrepareDispatch(
     IUnityGraphicsVulkan* vulkan = VPT_GetUnityVulkan();
     VkDevice device = VPT_GetInstance().device;
 
-    // ── Access 6 Unity RenderTextures as VkImages (ObserveOnly: query handles only) ──
+    // ── Access 7 Unity RenderTextures as VkImages (ObserveOnly: query handles only) ──
     // 说明：AccessTexture 会进入 Unity 的纹理访问协议，若与渲染线程状态冲突会阻塞，
     // 是主线程最容易卡住的位置之一 —— 每一个都单独记阶段。
     VPTTrace::Stage("prepare:AccessTexture(output)");
@@ -688,6 +734,8 @@ void VPTDispatch::PrepareDispatch(
     if (!EnsureImageView(vulkan, device, specularAlbedoPtr, 4)) return;
     VPTTrace::Stage("prepare:AccessTexture(specGuide)");
     if (!EnsureImageView(vulkan, device, specGuidePtr, 5)) return;
+    VPTTrace::Stage("prepare:AccessTexture(fog)");
+    if (!EnsureImageView(vulkan, device, fogPtr, 6)) return;
 
     // ── Access 4 Unity Texture2DArrays as VkImages (read) ──
     VPTTrace::Stage("prepare:AccessTextureArray(baseColor)");
@@ -711,19 +759,21 @@ void VPTDispatch::PrepareDispatch(
         // 稳态（句柄稳定）下这些计数全是 0 → 一行都不写。
         // 只有真的发生 ImageView 重建 / 指针变化才输出（异常态，每 2 s 一行可接受）。
         uint32_t anyChange = 0;
-        for (int i = 0; i < 6; i++) anyChange += s_ViewRecreateCount[i] + s_PtrChangeCount[i];
+        for (int i = 0; i < kOutputViewCount; i++) anyChange += s_ViewRecreateCount[i] + s_PtrChangeCount[i];
         for (int i = 0; i < 4; i++) anyChange += s_TexViewRecreateCount[i] + s_TexPtrChangeCount[i];
         if (anyChange != 0)
         {
-            VPTTrace::Line("view recreate /120 frames: out=%u,%u,%u,%u,%u,%u texArray=%u,%u,%u,%u "
-                           "| ptrChanged out=%u,%u,%u,%u,%u,%u tex=%u,%u,%u,%u "
+            VPTTrace::Line("view recreate /120 frames: out=%u,%u,%u,%u,%u,%u,%u texArray=%u,%u,%u,%u "
+                           "| ptrChanged out=%u,%u,%u,%u,%u,%u,%u tex=%u,%u,%u,%u "
                            "| queryInterval out=%u tex=%u",
                            s_ViewRecreateCount[0], s_ViewRecreateCount[1], s_ViewRecreateCount[2],
                            s_ViewRecreateCount[3], s_ViewRecreateCount[4], s_ViewRecreateCount[5],
+                           s_ViewRecreateCount[6],
                            s_TexViewRecreateCount[0], s_TexViewRecreateCount[1],
                            s_TexViewRecreateCount[2], s_TexViewRecreateCount[3],
                            s_PtrChangeCount[0], s_PtrChangeCount[1], s_PtrChangeCount[2],
                            s_PtrChangeCount[3], s_PtrChangeCount[4], s_PtrChangeCount[5],
+                           s_PtrChangeCount[6],
                            s_TexPtrChangeCount[0], s_TexPtrChangeCount[1],
                            s_TexPtrChangeCount[2], s_TexPtrChangeCount[3],
                            s_OutThrottle[0].interval, s_TexThrottle[0].interval);
@@ -746,7 +796,7 @@ void VPTDispatch::PrepareDispatch(
                             "check for repeated AssetDatabase refresh / renderer reload.\n",
                     s_ViewHotWindows);
         }
-        for (int i = 0; i < 6; i++) { s_ViewRecreateCount[i] = 0; s_PtrChangeCount[i] = 0; }
+        for (int i = 0; i < kOutputViewCount; i++) { s_ViewRecreateCount[i] = 0; s_PtrChangeCount[i] = 0; }
         for (int i = 0; i < 4; i++) { s_TexViewRecreateCount[i] = 0; s_TexPtrChangeCount[i] = 0; }
     }
 
@@ -775,6 +825,17 @@ void VPTDispatch::PrepareDispatch(
     ubo.samplesPerPixel = samplesPerPixel;
     ubo.envIntensity = cameraData.envIntensity;
     ubo.envRotation  = cameraData.envRotation;
+    // 体积雾全局参数：x/y/w 来自 C#，z（盒数）由 native 按本帧实际上传数量覆写 ——
+    // 单一真相来源，shader 的循环上界永远和 SSBO 内容一致。
+    ubo.fogParams[0] = cameraData.fogParams[0];
+    ubo.fogParams[1] = cameraData.fogParams[1];
+    ubo.fogParams[2] = float(s_FogBoxCount);
+    ubo.fogParams[3] = cameraData.fogParams[3];
+    // marching 参数：x=步长(米), y=几何增长比(1=均匀), z=τ 截断阈值(<=0 关闭)
+    ubo.fogParams2[0] = cameraData.fogParams2[0];
+    ubo.fogParams2[1] = cameraData.fogParams2[1];
+    ubo.fogParams2[2] = cameraData.fogParams2[2];
+    ubo.fogParams2[3] = 0.0f;
     if (VPTScene::GetLightBuffer() == VK_NULL_HANDLE)
         ubo.lightCount = 0;
     memcpy(s_PathUBOMapped, &ubo, sizeof(PathTraceCameraUBO));
@@ -791,8 +852,8 @@ void VPTDispatch::PrepareDispatch(
     asInfo.accelerationStructureCount = 1;
     asInfo.pAccelerationStructures = &tlas;
 
-    VkDescriptorImageInfo imgInfos[6] = {};
-    for (int i = 0; i < 6; i++)
+    VkDescriptorImageInfo imgInfos[kOutputViewCount] = {};
+    for (int i = 0; i < kOutputViewCount; i++)
     {
         imgInfos[i].sampler     = VK_NULL_HANDLE;
         imgInfos[i].imageView   = s_OutputViews[i].view;
@@ -842,13 +903,19 @@ void VPTDispatch::PrepareDispatch(
     envAccelInfo.offset = 0;
     envAccelInfo.range  = envAccelInfo.buffer != VK_NULL_HANDLE ? VK_WHOLE_SIZE : 0;
 
+    // ── 雾盒数组（binding 20）：常驻 mapped buffer，没有盒时也要绑（不能绑 null）──
+    VkDescriptorBufferInfo fogBoxInfo{};
+    fogBoxInfo.buffer = s_FogBoxBuffer;
+    fogBoxInfo.offset = 0;
+    fogBoxInfo.range  = VK_WHOLE_SIZE;
+
     // ── 环形推进：本帧用下一套 descriptor set ──
     // 上一帧/上上帧的那几套可能还被 pending 的命令缓冲引用，绝对不能改写它们，
     // 否则验证层报 VUID-vkUpdateDescriptorSets-None-03047（BUG-002）。
     s_PathDescSet = s_PathDescSets[s_DescRingCursor % kDescRingSize];
     s_DescRingCursor++;
 
-    VkWriteDescriptorSet writes[19] = {};
+    VkWriteDescriptorSet writes[21] = {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].pNext = &asInfo;
     writes[0].dstSet = s_PathDescSet;
@@ -916,28 +983,45 @@ void VPTDispatch::PrepareDispatch(
     writes[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[16].pImageInfo = &imgInfos[5];
 
-    // binding 16/17: HDR env texture + EnvAccel SSBO（占用数组下标 17/18）
+    // binding 19/20: 体积雾图 + 雾盒数组（无条件写；盒数组为空时绑 0 内容 buffer）
+    // 同样占用紧邻下标 17/18，保证「env 缺失时截断到 19」仍然覆盖雾的这两个描述符。
+    writes[17].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[17].dstSet = s_PathDescSet;
+    writes[17].dstBinding = 19;
+    writes[17].descriptorCount = 1;
+    writes[17].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[17].pImageInfo = &imgInfos[6];
+
+    writes[18].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[18].dstSet = s_PathDescSet;
+    writes[18].dstBinding = 20;
+    writes[18].descriptorCount = 1;
+    writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[18].pBufferInfo = &fogBoxInfo;
+
+    // binding 16/17: HDR env texture + EnvAccel SSBO（占用数组下标 19/20）
     // 始终写入：未上传 HDR 时绑的是 VPTEnv 的占位资源；只有占位资源创建失败
-    // （句柄为 null）才退回只写前 17 个，避免给 vkUpdateDescriptorSets 传空句柄。
-    uint32_t writeCount = 17;
+    // （句柄为 null）才退回只写前 19 个（雾的两个描述符仍然有效），避免给
+    // vkUpdateDescriptorSets 传空句柄。
+    uint32_t writeCount = 19;
     if (envImgInfo.imageView != VK_NULL_HANDLE && envImgInfo.sampler != VK_NULL_HANDLE
         && envAccelInfo.buffer != VK_NULL_HANDLE)
     {
-        writes[17].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[17].dstSet = s_PathDescSet;
-        writes[17].dstBinding = 16;
-        writes[17].descriptorCount = 1;
-        writes[17].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[17].pImageInfo = &envImgInfo;
+        writes[19].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[19].dstSet = s_PathDescSet;
+        writes[19].dstBinding = 16;
+        writes[19].descriptorCount = 1;
+        writes[19].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[19].pImageInfo = &envImgInfo;
 
-        writes[18].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[18].dstSet = s_PathDescSet;
-        writes[18].dstBinding = 17;
-        writes[18].descriptorCount = 1;
-        writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[18].pBufferInfo = &envAccelInfo;
+        writes[20].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[20].dstSet = s_PathDescSet;
+        writes[20].dstBinding = 17;
+        writes[20].descriptorCount = 1;
+        writes[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[20].pBufferInfo = &envAccelInfo;
 
-        writeCount = 19;
+        writeCount = 21;
     }
     else
     {
@@ -955,7 +1039,51 @@ void VPTDispatch::PrepareDispatch(
     // ── Store pending dispatch dimensions for RenderCallback ──
     s_PendingWidth    = width;
     s_PendingHeight   = height;
+    // 雾 pass 的 extent 取雾图尺寸（= 输出分辨率），与 PT 的渲染分辨率不同（方案 §5.1）
+    s_PendingFogWidth  = fogWidth;
+    s_PendingFogHeight = fogHeight;
     s_DispatchPending = true;
+}
+
+// ── 雾盒上传（每帧，由 C# FogBoxManager 在 PrepareDispatch 之前调用）──
+// 单缓冲 + 永久 map：直接 memcpy 到 mapped 指针，下一帧 barrier 里算 HOST_WRITE→SHADER_READ。
+// 与 UBO 同一套假设：最多滞后 1~3 帧（kDescRingSize）。
+void VPTDispatch::UpdateFogBoxes(const VPT_FogBox* boxes, int32_t count)
+{
+    if (!s_PathReady || s_FogBoxMapped == nullptr)
+        return;
+
+    int32_t n = count;
+    if (n < 0) n = 0;
+    if (n > VPT_MAX_FOG_BOXES)
+    {
+        static bool s_WarnedOverflow = false;
+        if (!s_WarnedOverflow)
+        {
+            s_WarnedOverflow = true;
+            VPTTrace::Line("WARN: fog box count %d exceeds VPT_MAX_FOG_BOXES (%d) — truncated",
+                           count, (int)VPT_MAX_FOG_BOXES);
+        }
+        n = VPT_MAX_FOG_BOXES;
+    }
+
+    const size_t boxSize = sizeof(VPT_FogBox);
+    if (n > 0 && boxes != nullptr)
+        memcpy(s_FogBoxMapped, boxes, boxSize * (size_t)n);
+    // 尾部清零：shader 只读前 fogCount 个，但清掉可以让 RenderDoc / GPU 抓帧里
+    // 「残留上一帧的盒」不会误导排查。
+    if (n < VPT_MAX_FOG_BOXES)
+        memset((uint8_t*)s_FogBoxMapped + boxSize * (size_t)n, 0,
+               boxSize * (size_t)(VPT_MAX_FOG_BOXES - n));
+
+    if ((uint32_t)n != s_FogBoxCount)
+    {
+        // 低频：只在数量变化时打一行，便于验收「禁用 / contribute=false / 退化盒」的剔除结果
+        VPTTrace::Line("fog boxes: count %u -> %d", s_FogBoxCount, (int)n);
+        fprintf(stderr, "[VPT] fog boxes: %d\n", (int)n);
+        fflush(stderr);
+        s_FogBoxCount = (uint32_t)n;
+    }
 }
 
 // ── Phase 2: RenderCallback ────────────────────────────────
@@ -1141,21 +1269,26 @@ void VPTDispatch::RenderCallback(int eventID)
         return;
     }
 
-    // ── Barrier 1: UBO host write → ray tracing 读 + 6 images → GENERAL ──
+    // ── Barrier 1: host writes（UBO + 雾盒 SSBO）→ ray tracing 读；7 图 → GENERAL ──
     // oldLayout 用插件自己跟踪的布局：每次 dispatch 结束都恢复成
     // SHADER_READ_ONLY_OPTIMAL，所以稳态下就是它；只有新句柄（RT 重建/换分辨率）
     // 才是 UNDEFINED（这时丢弃内容是正确的）。不再每帧丢弃上一帧内容 —— §10④。
-    VkBufferMemoryBarrier uboBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
-    uboBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    uboBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    uboBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    uboBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    uboBarrier.buffer = s_PathUBOBuffer;
-    uboBarrier.offset = 0;
-    uboBarrier.size = sizeof(PathTraceCameraUBO);
+    VkBufferMemoryBarrier hostBarriers[2] = {};
+    hostBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    hostBarriers[0].srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    hostBarriers[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    hostBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    hostBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    hostBarriers[0].buffer = s_PathUBOBuffer;
+    hostBarriers[0].offset = 0;
+    hostBarriers[0].size = sizeof(PathTraceCameraUBO);
+    // 雾盒数组（每帧 memcpy 到 mapped 指针 → 必须同样过 barrier，与 UBO 同款）
+    hostBarriers[1] = hostBarriers[0];
+    hostBarriers[1].buffer = s_FogBoxBuffer;
+    hostBarriers[1].size   = (VkDeviceSize)sizeof(VPT_FogBox) * VPT_MAX_FOG_BOXES;
 
-    VkImageMemoryBarrier imgBarriers[6] = {};
-    for (int i = 0; i < 6; i++)
+    VkImageMemoryBarrier imgBarriers[kOutputViewCount] = {};
+    for (int i = 0; i < kOutputViewCount; i++)
     {
         const VkImageLayout oldLayout = s_OutputViews[i].layout;
 
@@ -1184,9 +1317,9 @@ void VPTDispatch::RenderCallback(int eventID)
         // 与 Blit（fragment 采样），所以 srcStage 覆盖 compute + fragment。
         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
             | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        // 消费者从 compute 换成 ray tracing（raygen 里写 6 张图）
+        // 消费者从 compute 换成 ray tracing（raygen 里写 7 张图、读 UBO/雾盒）
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-        0, 0, nullptr, 1, &uboBarrier, 6, imgBarriers);
+        0, 0, nullptr, 2, hostBarriers, kOutputViewCount, imgBarriers);
 
     // ── Trace rays ──
     // 直接用像素尺寸（不再 (w+7)/8）；一次调用覆盖整张图，raygen 内部跑完整个弹射循环。
@@ -1207,24 +1340,70 @@ void VPTDispatch::RenderCallback(int eventID)
         (uint32_t)s_PendingWidth, (uint32_t)s_PendingHeight, 1u);
     VPTTrace::Stage("dispatch:trace-rays-recorded");
 
-    // ── Barrier 2: 6 images GENERAL → SHADER_READ_ONLY (for Unity compute reads) ──
-    for (int i = 0; i < 6; i++)
+    // ── Trace rays #2: 体积雾（独立 raygen，输出分辨率）──
+    // 与主 PT 共用 pipeline / 描述符集 / miss / hit region，只把 raygen region 的
+    // deviceAddress 偏移到 fogRgen 那条**记录**（kRaygenRecordFog），extent 换成雾图尺寸。
+    // ⚠ 偏移量是 记录下标 × stride，不是 group 下标（两套编号不同，见 vpt_rt.h）。
+    // 它写在同一个 barrier 区间内，所以 barrier 2 一起覆盖（方案 §5.5）。
+    if (s_PendingFogWidth > 0 && s_PendingFogHeight > 0)
+    {
+        // ★ S2 起雾 raygen 要读 PT 刚写出的 gbuffer0.w（首命中距离，用来截断段长）：
+        //   两条 TraceRays 之间必须有 RAW 依赖，否则雾读到的是上一帧/未定义的深度
+        //   （表现为透视错误的软边、甚至整屏 T 抖动）。同布局 GENERAL→GENERAL 的
+        //   image barrier 就够：只建立执行顺序 + 写可见性，不做布局迁移。
+        VPTTrace::Stage("dispatch:barrier-fog-reads-gbuffer");
+        VkImageMemoryBarrier gbufRAW{};
+        gbufRAW.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        gbufRAW.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        gbufRAW.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        gbufRAW.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        gbufRAW.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        gbufRAW.image = s_OutputViews[1].image;          // 1 = gbufferPosDepth
+        gbufRAW.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        gbufRAW.subresourceRange.baseMipLevel   = 0;
+        gbufRAW.subresourceRange.levelCount     = 1;
+        gbufRAW.subresourceRange.baseArrayLayer = 0;
+        gbufRAW.subresourceRange.layerCount     = 1;
+        gbufRAW.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        gbufRAW.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            0, 0, nullptr, 0, nullptr, 1, &gbufRAW);
+
+        VPTTrace::Stage("dispatch:trace-rays-fog");
+        VkStridedDeviceAddressRegionKHR fogRaygenRegion{
+            s_PathSbt.raygen.deviceAddress
+                + (VkDeviceAddress)s_PathSbt.raygen.stride * VPTRt::kRaygenRecordFog,
+            s_PathSbt.raygen.stride,
+            s_PathSbt.raygen.stride };
+        VPTRt::CmdTraceRays()(cmd,
+            &fogRaygenRegion, &missRegion, &hitRegion, &callableRegion,
+            (uint32_t)s_PendingFogWidth, (uint32_t)s_PendingFogHeight, 1u);
+        VPTTrace::Stage("dispatch:trace-rays-fog-recorded");
+    }
+
+    // ── Barrier 2: 7 images GENERAL → SHADER_READ_ONLY (for Unity compute/fragment reads) ──
+    for (int i = 0; i < kOutputViewCount; i++)
     {
         imgBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         imgBarriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        imgBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        // S2 起雾 raygen 会**读** gbuffer0，布局迁移前必须等这个读也结束，
+        // 所以 srcAccess 同时包含 READ（只加不减，对其它图无副作用）。
+        imgBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
         imgBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     }
 
-    // src 换成 ray tracing；dst 保持 compute + fragment（MotionVector compute / NGX / Blit 都在后面读）
+    // src 换成 ray tracing；dst 保持 compute + fragment（MotionVector compute / NGX / Blit
+    // / PostGraph 的雾合成 pass 都在后面读）
     VPTTrace::Stage("dispatch:barrier-2-images-to-sro");
     vkCmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        0, 0, nullptr, 0, nullptr, 6, imgBarriers);
+        0, 0, nullptr, 0, nullptr, kOutputViewCount, imgBarriers);
 
-    // 记录本帧结束时这 6 张图的布局，供下一帧 barrier 的 oldLayout 使用
-    for (int i = 0; i < 6; i++)
+    // 记录本帧结束时这 7 张图的布局，供下一帧 barrier 的 oldLayout 使用
+    for (int i = 0; i < kOutputViewCount; i++)
         s_OutputViews[i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     VPTGpuTimer::Mark(cmd);   // T4: 路径追踪 dispatch 结束
@@ -1252,7 +1431,7 @@ void VPTDispatch::DestroyPathTracePipeline(VkDevice device)
     if (hadAnything && !VPT_IsDeviceLost())
         VPT_CheckVk(vkDeviceWaitIdle(device), "vkDeviceWaitIdle(DestroyPathTracePipeline)");
 
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < kOutputViewCount; i++)
     {
         if (s_OutputViews[i].view) { vkDestroyImageView(device, s_OutputViews[i].view, nullptr); s_OutputViews[i].view = VK_NULL_HANDLE; }
         s_OutputViews[i].image  = VK_NULL_HANDLE;
@@ -1268,6 +1447,12 @@ void VPTDispatch::DestroyPathTracePipeline(VkDevice device)
     if (s_PathUBOMapped) { vkUnmapMemory(device, s_PathUBOMemory); s_PathUBOMapped = nullptr; }
     if (s_PathUBOBuffer) { vkDestroyBuffer(device, s_PathUBOBuffer, nullptr); s_PathUBOBuffer = VK_NULL_HANDLE; }
     if (s_PathUBOMemory) { vkFreeMemory(device, s_PathUBOMemory, nullptr); s_PathUBOMemory = VK_NULL_HANDLE; }
+
+    // 雾盒 SSBO（与 UBO 同一套生命周期）
+    if (s_FogBoxMapped) { vkUnmapMemory(device, s_FogBoxMemory); s_FogBoxMapped = nullptr; }
+    if (s_FogBoxBuffer) { vkDestroyBuffer(device, s_FogBoxBuffer, nullptr); s_FogBoxBuffer = VK_NULL_HANDLE; }
+    if (s_FogBoxMemory) { vkFreeMemory(device, s_FogBoxMemory, nullptr); s_FogBoxMemory = VK_NULL_HANDLE; }
+    s_FogBoxCount = 0;
 
     // SBT 与 pipeline 同生共死：先 SBT 后 pipeline
     VPTRt::DestroyBindingTable(device, s_PathSbt);

@@ -18,7 +18,7 @@
 //    · mat4 * vec4 → mul(mat4, vec4)：Slang 的 row_major 定量为
 //      「内存行主序」，与 GLSL 的 `layout(row_major) mat4` 一一对应
 //
-//  binding 编号与 C++ 侧 18 个槽位严格一一对应（见 vpt_dispatch.cpp）。
+//  binding 编号与 C++ 侧 21 个槽位严格一一对应（见 vpt_dispatch.cpp）。
 // ══════════════════════════════════════════════════════════════
 
 #define PI 3.14159265359f
@@ -79,6 +79,14 @@
 //       写 0 等于「本帧没有镜面几何信息」→ RR 退回主表面重投影，不会算错虚拟点。
 [[vk::image_format("rgba16f")]] [[vk::binding(18, 0)]] RWTexture2D<float4> specGuideImg;
 
+// ── 体积雾（AABB 雾盒合成层）────────────────────────────────────
+// 独立 raygen（pt.slang 的 fogRgen）写这张图，PostGraph 的 FogComposite pass 读它：
+//   rgb = 单次散射 S（radiance）
+//   a   = 透射 T（0..1）
+// 尺寸 = **输出分辨率**（967×544），与 DLSS / 渲染分辨率无关，所以没有上采样。
+// 每帧无条件写（无雾时整图写 (0,0,0,1)），合成端永远是恒等操作 —— 见方案 §5.4。
+[[vk::image_format("rgba16f")]] [[vk::binding(19, 0)]] RWTexture2D<float4> fogImg;
+
 // C++ 侧 PathTraceCameraUBO：208B / std140。
 // row_major：C++ 传的是 Unity 的 Matrix4x4（行主序 16 float），
 // 必须显式声明 row_major，否则会被当成列主序 → 相机全错。
@@ -94,6 +102,8 @@ struct CameraUBO
     uint               samplesPerPixel; // 196
     float              envIntensity;   // 200  HDR env intensity multiplier
     float              envRotation;    // 204  HDR env 绕 Y 轴旋转，单位弧度
+    float4             fogParams;      // 208  x=enabled, y=debugMode, z=fogBoxCount, w=fogMaxLights
+    float4             fogParams2;     // 224  x=fogStepSize(米), yzw=预留
 };
 
 [[vk::binding(4, 0)]] ConstantBuffer<CameraUBO> cam;
@@ -157,6 +167,28 @@ struct InstanceInfo
 [[vk::binding(7, 0)]] StructuredBuffer<InstanceInfo> instances;
 [[vk::binding(8, 0)]] StructuredBuffer<VPT_Material> materials;
 [[vk::binding(9, 0)]] StructuredBuffer<VPT_Light>    lights;
+
+// ── 雾盒数组（binding 20，48B/盒，与 vpt_types.h VPT_FogBox 严格一致）──
+// 每帧由 C# 侧 FogBoxManager 通过 host-visible SSBO 上传（不走 VPT_SceneUpdate），
+// 所以雾盒可以每帧移动/改参数。只有前 fogParams.z 个是有效数据。
+//   mn     : xyz = 世界 AABB min，w = sigmaT（1/m）
+//   mx     : xyz = 世界 AABB max，w = g（HG 非对称因子）
+//   albedo : rgb = 单次散射反照率（σs = σt·albedo），w = 预留（falloff / flags）
+struct VPT_FogBox
+{
+    float4 mn;
+    float4 mx;
+    float4 albedo;
+};
+
+// 编译期上界，必须与 vpt_types.h VPT_MAX_FOG_BOXES / C# FogBoxManager.MaxFogBoxes 一致
+#define MAX_FOG_BOXES 16
+
+// 单段 marching 的步数上限（步长由 Inspector 的 fogStepSize 决定）。
+// 超过时自动放大步长而不是静默欠积分：否则 stepSize 设得极小 + 长段会让人以为「雾变淡了」。
+#define MAX_FOG_STEPS 1024
+
+[[vk::binding(20, 0)]] StructuredBuffer<VPT_FogBox> fogBoxes;
 
 // ── Texture Arrays（binding 10..13，combined image sampler）──
 [[vk::binding(10, 0)]] Sampler2DArray<float4> baseColorTex;
