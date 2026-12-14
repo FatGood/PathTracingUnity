@@ -306,6 +306,9 @@ public class ModelManager : MonoBehaviour
         var materials    = new List<PathMaterial>();
         var matToId      = new Dictionary<Material, int>();
         var meshToBlas   = new Dictionary<Mesh, int>();
+        // 多 subMesh mesh 的 BLAS 去重键：(mesh, subMeshIndex)。几何只取决于该 subMesh，
+        // 材质由实例携带，所以同一 mesh 被不同材质数组复用时仍可共享 BLAS。
+        var subMeshToBlas = new Dictionary<(Mesh mesh, int subMesh), int>();
         _blasRecords.Clear();
         _instances.Clear();
         CleanupSkinnedTrackers();
@@ -364,7 +367,49 @@ public class ModelManager : MonoBehaviour
             var renderer = go.GetComponent<MeshRenderer>();
             if (renderer == null || !renderer.enabled) continue;
 
-            // —— 1a. 为每个唯一 mesh 登记 BLAS 区间（去重）——
+            // —— 1a. 多 subMesh：PT 材质是 per-instance（instanceCustomIndex 携带 materialID），
+            //         一个 BLAS 只能挂一个材质，所以按 subMesh 拆 BLAS + 同 transform 实例，
+            //         与 SMR 多材质路径一致；单 subMesh 仍走原路径（不重映射顶点、不膨胀 BLAS）。——
+            if (mesh.subMeshCount > 1)
+            {
+                Material[] subMats = renderer.sharedMaterials;
+
+                for (int s = 0; s < mesh.subMeshCount; s++)
+                {
+                    int[] subTris = mesh.GetTriangles(s);
+                    if (subTris == null || subTris.Length < 3) continue;
+
+                    if (!subMeshToBlas.TryGetValue((mesh, s), out int subBlasId))
+                    {
+                        // 退化 mesh 不登记 BLAS：一旦登记而 native 跳过它，s_BLASes 按 push_back
+                        // 下标索引会让后续所有实例的 blasID 集体错位（与下方单 subMesh 注释同源）。
+                        int vertBase = globalVerts.Count;
+                        int triBase  = globalTris.Count;
+                        int subVertCount;
+                        AppendSubMeshGeometry(globalVerts, globalTris, mesh, subTris, out subVertCount);
+                        subBlasId = RegisterBlas(vertBase, subVertCount, triBase, subTris.Length / 3);
+                        subMeshToBlas[(mesh, s)] = subBlasId;
+                    }
+
+                    // 材质槽缺失时回退首材质（URP 在材质槽数少于 subMesh 数时也会复用末槽）
+                    Material subMat = (subMats != null && s < subMats.Length) ? subMats[s] : null;
+                    if (subMat == null) subMat = renderer.sharedMaterial;
+                    if (!matToId.TryGetValue(subMat, out int subMaterialId))
+                    {
+                        subMaterialId = materials.Count;
+                        matToId[subMat] = subMaterialId;
+                        volumeParams.TryGetValue(subMat, out VolumeGlassMaterialParams subVolume);
+                        materials.Add(GetMaterial(subMat, TextureArrays, subVolume));
+                    }
+
+                    AddInstance(go.transform, (uint)subMaterialId, (uint)subBlasId);
+                    collectedInstanceCount++;
+                }
+
+                continue;
+            }
+
+            // —— 1a'. 单 subMesh：为每个唯一 mesh 登记 BLAS 区间（去重）——
             if (!meshToBlas.TryGetValue(mesh, out int blasId))
             {
                 // 退化 mesh 一律不登记 BLAS：空 mesh（vertexCount == 0）、点云/线框拓扑、
@@ -389,7 +434,7 @@ public class ModelManager : MonoBehaviour
                 meshToBlas[mesh] = blasId;
             }
 
-            // —— 1b. 收集材质（去重，取 renderer 的首材质，单材质约束）——
+            // —— 1b. 收集材质（去重；单 subMesh 取 renderer 首材质）——
             Material mat = renderer.sharedMaterial;
             if (mat == null) mat = renderer.material;
             if (!matToId.TryGetValue(mat, out int materialId))
@@ -917,6 +962,68 @@ public class ModelManager : MonoBehaviour
             });
         }
         return tris.Length / 3;
+    }
+
+    /// <summary>
+    /// 把指定 subMesh 的几何追加到全局数组：只保留该 subMesh 实际引用的顶点，
+    /// 并重映射为从 0 开始的连续局部索引（与 SMR 多材质路径同一套做法）。
+    /// vertCount 返回追加的顶点数，供 RegisterBlas 记录区间。
+    /// </summary>
+    private static void AppendSubMeshGeometry(List<PathVertex> globalVerts,
+                                              List<PathTriangle> globalTris,
+                                              Mesh mesh, int[] subTris, out int vertCount)
+    {
+        Vector3[] verts = mesh.vertices;
+        Vector3[] norms = mesh.normals;
+        Vector4[] tangs = mesh.tangents;
+        Vector2[] uvs   = mesh.uv;
+        Color[]   colors = mesh.colors;
+        bool hasNormal  = norms  != null && norms.Length  == verts.Length;
+        bool hasTangent = tangs  != null && tangs.Length  == verts.Length;
+        bool hasUv      = uvs    != null && uvs.Length     == verts.Length;
+        bool hasColor   = colors != null && colors.Length == verts.Length;
+
+        var remap       = new Dictionary<int, int>(subTris.Length);
+        var origIndices = new int[subTris.Length];
+        var remappedTris = new int[subTris.Length];
+        int next = 0;
+
+        for (int i = 0; i < subTris.Length; i++)
+        {
+            int old = subTris[i];
+            if (!remap.TryGetValue(old, out int local))
+            {
+                local = next++;
+                remap[old] = local;
+                origIndices[local] = old;
+            }
+            remappedTris[i] = local;
+        }
+
+        for (int local = 0; local < next; local++)
+        {
+            int old = origIndices[local];
+            globalVerts.Add(new PathVertex
+            {
+                pos     = verts[old],
+                normal  = hasNormal  ? norms[old]  : Vector3.zero,
+                tangent = hasTangent ? tangs[old]  : Vector4.zero,
+                uv      = hasUv      ? uvs[old]    : Vector2.zero,
+                color   = hasColor   ? colors[old] : Color.white
+            });
+        }
+
+        for (int i = 0; i < remappedTris.Length; i += 3)
+        {
+            globalTris.Add(new PathTriangle
+            {
+                v0 = (uint)remappedTris[i],
+                v1 = (uint)remappedTris[i + 1],
+                v2 = (uint)remappedTris[i + 2]
+            });
+        }
+
+        vertCount = next;
     }
 
     // ═══════════════════════════════════════════════════════════
