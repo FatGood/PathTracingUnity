@@ -580,9 +580,6 @@ void btdfSample(VPT_Material mat, float3 N, float3 T, float3 B,
         if (tir ? (side <= 0.0f) : (side >= 0.0f)) return;
     }
 
-    float fresnel   = schlickFresnelScalar(mat.ior, k1h);
-    float transProb = 1.0f - fresnel;
-
     float G = G_SmithGGX(nk1, nk2, a2);
     float D = D_GGX(max(dot(N, H), 0.0f), a2);
 
@@ -604,10 +601,10 @@ void btdfSample(VPT_Material mat, float3 N, float3 T, float3 B,
     // 否则前后两个表面各乘一次 baseColor → T_total = T_layer²。
     float3 transTint = isVolume ? float3(1.0f) : mat.albedo.rgb;
 
-    if (thinWalled || tir)
-        bsdf = transTint * G * pdf;
-    else
-        bsdf = transTint * G * transProb * pdf;
+    // Fresnel 反射/透射权重已经通过 findLobe → computeLobeWeights 的 lobe
+    // 选择概率生效（pdf 不含选择概率，选择概率直接充当能量权重）。这里不能再乘
+    // (1 - fresnel)，否则体积分支会把 Fresnel 计入两次，透射能量变成 (1-F)^2。
+    bsdf = transTint * G * pdf;
 }
 
 // ── BTDF evaluation (for NEE) ──

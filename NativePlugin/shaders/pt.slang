@@ -216,7 +216,9 @@ void rgenMain()
             {
                 uint2 storeCoord = storeCoordFromPixel(pixel, h);
                 gbufferPosDepth[storeCoord]    = float4(P, hit.hitT);
-                gbufferNormalRough[storeCoord] = float4(Ngeo, mat.roughness);
+                // RR 需要 shading normal：有法线贴图时是扰动后的 N，无法线贴图时
+                // 是顶点插值法线；Ngeo 只用于射线偏移/可见性，不喂给 RR。
+                gbufferNormalRough[storeCoord] = float4(N, mat.roughness);
                 // DLSS RR albedo 分解（RR Guide 3.4）：
                 //   Diffuse  = albedo * (1 - metallic)
                 //   Specular = EnvBRDFApprox(F0, roughness^2, NdotV)，N 为扰动后 shading normal
@@ -962,10 +964,10 @@ void rahitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectionAttr
         }
     }
 
-    // Factor E: roughness/metallic attenuation
+    // Factor E: metallic attenuation
+    // 不再乘经验性的粗糙度衰减 lerp(0.65, 1, 1-r²)：主路径 BSDF 没有该因子，
+    // 保留会让半透明阴影比着色结果偏暗、两侧能量不一致。
     layerT *= (1.0f - mat.metallic);
-    float roughnessEffect = 1.0f - (mat.roughness * mat.roughness);
-    layerT *= lerp(0.65f, 1.0f, roughnessEffect);
 
     payload.totalTransmission *= layerT;
 

@@ -155,7 +155,7 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
         h = Mathf.Max(1, h);
     }
 
-    // ── Halton 序列抖动生成器（8 相位循环，用于 DLSS 时域抖动） ──
+    // ── Halton 序列抖动生成器（32 相位循环，用于 DLSS 时域抖动） ──
     // 返回 [-0.5, 0.5] 范围的亚像素偏移（渲染像素空间）
     private static float Halton(int index, int haltonBase)
     {
@@ -168,10 +168,10 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
         return r - 0.5f;
     }
 
-    /// <summary>获取当前帧的 Halton(2,3) 抖动偏移（8 相位循环）</summary>
+    /// <summary>获取当前帧的 Halton(2,3) 抖动偏移（32 相位循环）</summary>
     public static Vector2 GetJitter(int frameCount)
     {
-        int phase = (frameCount % 8) + 1;
+        int phase = (frameCount % 32) + 1;
         return new Vector2(Halton(phase, 2), Halton(phase, 3));
     }
 
@@ -451,7 +451,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         Matrix4x4 curView = camera.worldToCameraMatrix;
         Matrix4x4 curProj = camera.projectionMatrix;
 
-        // ── DLSS 抖动：Halton(2,3) 8 相位循环，渲染像素空间 [-0.5,0.5] ──
+        // ── DLSS 抖动：Halton(2,3) 32 相位循环，渲染像素空间 [-0.5,0.5] ──
         // NGX 要求传出的 jitter 与渲染 jitter 数值一致且单位为输出像素
         Vector2 jitter = _feature.dlssEnabled
             ? PathTraceRendererFeature.GetJitter(Time.frameCount)
