@@ -83,11 +83,18 @@
 // 独立 raygen（pt.slang 的 fogRgen）写这张图，PostGraph 的 FogComposite pass 读它：
 //   rgb = 单次散射 S（radiance）
 //   a   = 透射 T（0..1）
-// 尺寸 = **输出分辨率**（967×544），与 DLSS / 渲染分辨率无关，所以没有上采样。
+// 尺寸 = **输出分辨率**（1025×577），与 DLSS / 渲染分辨率无关，所以没有上采样。
 // 每帧无条件写（无雾时整图写 (0,0,0,1)），合成端永远是恒等操作 —— 见方案 §5.4。
 [[vk::image_format("rgba16f")]] [[vk::binding(19, 0)]] RWTexture2D<float4> fogImg;
 
-// C++ 侧 PathTraceCameraUBO：208B / std140。
+// ── 体积雾 froxel 的 3D 体积（binding 21 = storage，22 = sampled）──
+// fogMarchRgen 每列原地写（rgb = 累计 S，a = 累计 T）→ fogRgen 用 fogVolumeTex
+// 按表面深度采样一次。格式 rgba16f，与 native 侧
+// VK_FORMAT_R16G16B16A16_SFLOAT 一致。
+[[vk::image_format("rgba16f")]] [[vk::binding(21, 0)]] RWTexture3D<float4> fogVolume;
+[[vk::binding(22, 0)]] Sampler3D<float4> fogVolumeTex;
+
+// C++ 侧 PathTraceCameraUBO：256B / std140。
 // row_major：C++ 传的是 Unity 的 Matrix4x4（行主序 16 float），
 // 必须显式声明 row_major，否则会被当成列主序 → 相机全错。
 struct CameraUBO
@@ -103,10 +110,35 @@ struct CameraUBO
     float              envIntensity;   // 200  HDR env intensity multiplier
     float              envRotation;    // 204  HDR env 绕 Y 轴旋转，单位弧度
     float4             fogParams;      // 208  x=enabled, y=debugMode, z=fogBoxCount, w=fogMaxLights
-    float4             fogParams2;     // 224  x=fogStepSize(米), yzw=预留
+    float4             fogParams2;     // 224  x=gridZ, y=zNear, z=zFar(米), w=k(分布指数)
+    float4             fogParams3;     // 240  x=gridX, y=gridY, z=volumeReady, w=预留
+    float4             fogParams4;     // 256  x=minStep(米), y=maxStepsPerSlice, z/w=预留
 };
 
 [[vk::binding(4, 0)]] ConstantBuffer<CameraUBO> cam;
+
+// 视空间深度 z（>0）↔ 归一化切片坐标 s∈[0,1]（平移指数分布）。
+// 与 native 写进 fogParams2 的参数必须一致；resolve / march 两处共用。
+float SliceToViewZ(float s)
+{
+    float zN = cam.fogParams2.y;
+    float zF = cam.fogParams2.z;
+    float k  = max(cam.fogParams2.w, 0.0f);
+    if (k < 1e-3f) return zN + (zF - zN) * s;
+    return zN + (zF - zN) * (exp(k * s) - 1.0f) / (exp(k) - 1.0f);
+}
+
+float ViewZToSlice(float z)
+{
+    float zN = cam.fogParams2.y;
+    float zF = cam.fogParams2.z;
+    float k  = max(cam.fogParams2.w, 0.0f);
+    float d  = max(zF - zN, 1e-4f);
+    if (k < 1e-3f) return clamp((z - zN) / d, 0.0f, 1.0f);
+    float e = exp(k);
+    float inner = 1.0f + (z - zN) * (e - 1.0f) / d;
+    return clamp(log(max(inner, 1e-6f)) / k, 0.0f, 1.0f);
+}
 
 // ── SSBO 结构体（与 vpt_types.h 严格一致）──────────────────────
 struct VPT_Vertex
@@ -183,10 +215,6 @@ struct VPT_FogBox
 
 // 编译期上界，必须与 vpt_types.h VPT_MAX_FOG_BOXES / C# FogBoxManager.MaxFogBoxes 一致
 #define MAX_FOG_BOXES 16
-
-// 单段 marching 的步数上限（步长由 Inspector 的 fogStepSize 决定）。
-// 超过时自动放大步长而不是静默欠积分：否则 stepSize 设得极小 + 长段会让人以为「雾变淡了」。
-#define MAX_FOG_STEPS 1024
 
 [[vk::binding(20, 0)]] StructuredBuffer<VPT_FogBox> fogBoxes;
 

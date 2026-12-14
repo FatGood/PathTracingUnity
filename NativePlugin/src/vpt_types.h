@@ -153,11 +153,18 @@ struct VPT_CameraData
     // 注意：z 由 native 侧按「本帧实际已上传的盒数」覆写（见 PrepareDispatch），
     //       避免 C# 与 SSBO 内容出现两个真相来源。
     float    fogParams[4];
-    // ── 体积雾 marching 参数（1×vec4，224B ~ 240B）──
-    //   x = fogStepSize（米），yzw = 预留
+    // ── froxel 参数（1×vec4，224B ~ 240B）──
+    //   x = gridZ（3D 深度分辨率）, y = zNear, z = zFar(fogVolumeFar), w = k（分布指数）
     float    fogParams2[4];
+    // ── froxel 网格（1×vec4，224B ~ 240B）──
+    //   x = gridX, y = gridY, z = volumeReady, w = 预留
+    //   x/y/z 由 native 覆写（gridX/Y 由输出分辨率与 tile 算出，ready 由 3D 图创建结果决定）
+    float    fogParams3[4];
+    // ── march 参数（1×vec4，240B ~ 256B）──
+    //   x = minStep（片内最小步长，米）, y = maxStepsPerSlice, zw = 预留
+    float    fogParams4[4];
 };
-static_assert(sizeof(VPT_CameraData) == 224, "VPT_CameraData must be 224 bytes");
+static_assert(sizeof(VPT_CameraData) == 256, "VPT_CameraData must be 256 bytes");
 
 // ═══════════════════════════════════════════════════════════
 //  场景更新参数（VPT_UpdateScene 的打包形式）

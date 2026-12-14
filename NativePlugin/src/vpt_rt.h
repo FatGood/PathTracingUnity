@@ -66,21 +66,23 @@ namespace VPTRt {
     ///   0 = raygen0 (rgenMain，主路径，渲染分辨率)
     ///   1 = missMain (GENERAL)        2 = missShadow (GENERAL)
     ///   3 = hit group 0 (主路径 CH+AH) 4 = hit group 1 (阴影 CH+AH)
-    ///   5 = raygen1 (fogRgen，体积雾，输出分辨率) —— 用 raygen region 的 deviceAddress
-    ///       偏移 kGroupFogRaygen*stride 单独 TraceRays，miss/hit region 复用。
-    static constexpr uint32_t kGroupCount = 6;
+    ///   5 = raygen1 (fogRgen，体积雾 resolve，输出分辨率)
+    ///   6 = raygen2 (fogMarchRgen，每列步进 + 前缀累计，2D extent)
+    static constexpr uint32_t kGroupCount = 7;
     static constexpr uint32_t kGroupRaygen = 0;
     static constexpr uint32_t kGroupMissMain = 1;
     static constexpr uint32_t kGroupMissShadow = 2;
     static constexpr uint32_t kGroupHitMain = 3;
     static constexpr uint32_t kGroupHitShadow = 4;
     static constexpr uint32_t kGroupFogRaygen = 5;
+    static constexpr uint32_t kGroupFogMarchRaygen = 6;
 
     /// raygen region 内的**记录下标**（注意：region 里只放 raygen 组，按记录顺序紧密排列，
     /// 下标 != group 下标 —— 用 kGroupFogRaygen 去偏移会跳过 4 条记录，读到垃圾）。
     static constexpr uint32_t kRaygenRecordMain = 0;
     static constexpr uint32_t kRaygenRecordFog  = 1;
-    static constexpr uint32_t kRaygenRecordCount = 2;
+    static constexpr uint32_t kRaygenRecordFogMarch = 2;
+    static constexpr uint32_t kRaygenRecordCount = 3;
 
     /// 创建 SBT：查 group 句柄 → 按 properties 对齐写入 → 取 buffer device address。
     /// 失败时打印具体原因并返回 false（资源已回滚）。

@@ -48,6 +48,7 @@ static VkBuffer       s_FogBoxBuffer   = VK_NULL_HANDLE;
 static VkDeviceMemory s_FogBoxMemory   = VK_NULL_HANDLE;
 static void*          s_FogBoxMapped   = nullptr;
 static uint32_t       s_FogBoxCount    = 0;    // 本帧实际有效的盒数（写进 UBO fogParams.z）
+static bool           s_FogMarchEnabled = false;  // 本帧是否跑 march（resolve 总会跑）
 static VPTRt::BindingTable s_PathSbt;          // 与 pipeline 同生共死
 static bool s_PathReady = false;
 // 创建失败后不再每帧重试（方案 P3.4）：失败是确定性的（扩展缺失/驱动拒绝链接），
@@ -127,6 +128,191 @@ static VkResult CreateHostBuffer(
     return VK_SUCCESS;
 }
 
+// ═══════════════════════════════════════════════════════════
+//  froxel 3D 体积（binding 21/22）
+//  RGBA16F、VK_IMAGE_TYPE_3D、usage SAMPLED|STORAGE、常驻 GENERAL。
+//  march 原地写累计量 → resolve 采样；两趟之间用 GENERAL→GENERAL
+//  barrier 建 RAW 依赖。尺寸由输出分辨率（tile=8）与 fogVolumeSlices 决定。
+// ═══════════════════════════════════════════════════════════
+static VkImage        s_FogVolumeImage        = VK_NULL_HANDLE;
+static VkDeviceMemory s_FogVolumeMemory       = VK_NULL_HANDLE;
+static VkImageView    s_FogVolumeStorageView  = VK_NULL_HANDLE;
+static VkImageView    s_FogVolumeSampledView  = VK_NULL_HANDLE;
+static VkSampler      s_FogVolumeSampler      = VK_NULL_HANDLE;
+static uint32_t       s_FogVolumeGridX        = 0;
+static uint32_t       s_FogVolumeGridY        = 0;
+static uint32_t       s_FogVolumeGridZ        = 0;
+static bool           s_FogVolumeReady        = false;   // 真实尺寸创建成功（resolve 可采样）
+static bool           s_FogVolumeFormatChecked = false;
+static bool           s_FogVolumeFormatOk     = false;
+static VkImageLayout  s_FogVolumeLayout       = VK_IMAGE_LAYOUT_UNDEFINED;
+
+static void DestroyFogVolume(VkDevice device)
+{
+    if (device == VK_NULL_HANDLE) return;
+    if (s_FogVolumeSampler)     { vkDestroySampler(device, s_FogVolumeSampler, nullptr); s_FogVolumeSampler = VK_NULL_HANDLE; }
+    if (s_FogVolumeStorageView) { vkDestroyImageView(device, s_FogVolumeStorageView, nullptr); s_FogVolumeStorageView = VK_NULL_HANDLE; }
+    if (s_FogVolumeSampledView) { vkDestroyImageView(device, s_FogVolumeSampledView, nullptr); s_FogVolumeSampledView = VK_NULL_HANDLE; }
+    if (s_FogVolumeImage)       { vkDestroyImage(device, s_FogVolumeImage, nullptr); s_FogVolumeImage = VK_NULL_HANDLE; }
+    if (s_FogVolumeMemory)      { vkFreeMemory(device, s_FogVolumeMemory, nullptr); s_FogVolumeMemory = VK_NULL_HANDLE; }
+    s_FogVolumeReady  = false;
+    s_FogVolumeGridX  = s_FogVolumeGridY = s_FogVolumeGridZ = 0;
+    s_FogVolumeLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+// 创建（或复用）3D 体积。失败时尝试 1×1×1 占位（保证 descriptor 合法，resolve 会因
+// fogParams3.z=0 早退写恒等），并返回 false。
+static bool EnsureFogVolume(VkDevice device, VkPhysicalDevice gpu,
+                            uint32_t gridX, uint32_t gridY, uint32_t gridZ)
+{
+    if (gridX == 0 || gridY == 0 || gridZ == 0)
+        return false;
+    if (s_FogVolumeImage != VK_NULL_HANDLE &&
+        gridX == s_FogVolumeGridX && gridY == s_FogVolumeGridY && gridZ == s_FogVolumeGridZ)
+        return s_FogVolumeReady;
+
+    // 尺寸变化会销毁旧图；先等 GPU 排空，避免 pending 命令缓冲还在引用旧 image/view。
+    // 只在参数真正变化时发生（改 fogVolumeSlices / 输出分辨率），可以接受一次同步。
+    if (s_FogVolumeImage != VK_NULL_HANDLE && !VPT_IsDeviceLost())
+        VPT_CheckVk(vkDeviceWaitIdle(device), "vkDeviceWaitIdle(fog volume recreate)");
+
+    DestroyFogVolume(device);
+
+    if (!s_FogVolumeFormatChecked)
+    {
+        s_FogVolumeFormatChecked = true;
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT
+                                        | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        s_FogVolumeFormatOk = (fp.optimalTilingFeatures & need) == need;
+        if (!s_FogVolumeFormatOk)
+            fprintf(stderr, "[VPT] WARN: RGBA16F 3D storage/linear unsupported — froxel fog disabled.\n");
+    }
+    if (!s_FogVolumeFormatOk)
+        return false;
+
+    bool realSize = true;
+    uint32_t sx = gridX, sy = gridY, sz = gridZ;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ci.imageType     = VK_IMAGE_TYPE_3D;
+        ci.format        = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ci.extent        = { sx, sy, sz };
+        ci.mipLevels     = 1;
+        ci.arrayLayers   = 1;
+        ci.samples       = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        ci.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkResult res = vkCreateImage(device, &ci, nullptr, &s_FogVolumeImage);
+        if (res != VK_SUCCESS)
+        {
+            if (attempt == 0) { realSize = false; sx = sy = sz = 1; continue; }
+            fprintf(stderr, "[VPT] fog volume: vkCreateImage failed: %d\n", res);
+            DestroyFogVolume(device);
+            return false;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device, s_FogVolumeImage, &req);
+        VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize  = req.size;
+        mai.memoryTypeIndex = FindMemoryType(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        res = vkAllocateMemory(device, &mai, nullptr, &s_FogVolumeMemory);
+        if (res != VK_SUCCESS)
+        {
+            if (attempt == 0) { vkDestroyImage(device, s_FogVolumeImage, nullptr); s_FogVolumeImage = VK_NULL_HANDLE; realSize = false; sx = sy = sz = 1; continue; }
+            fprintf(stderr, "[VPT] fog volume: vkAllocateMemory failed: %d\n", res);
+            DestroyFogVolume(device);
+            return false;
+        }
+        res = vkBindImageMemory(device, s_FogVolumeImage, s_FogVolumeMemory, 0);
+        if (res != VK_SUCCESS)
+        {
+            fprintf(stderr, "[VPT] fog volume: vkBindImageMemory failed: %d\n", res);
+            DestroyFogVolume(device);
+            return false;
+        }
+
+        VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vi.image    = s_FogVolumeImage;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        vi.format   = VK_FORMAT_R16G16B16A16_SFLOAT;
+        vi.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.baseMipLevel   = 0;
+        vi.subresourceRange.levelCount     = 1;
+        vi.subresourceRange.baseArrayLayer = 0;
+        vi.subresourceRange.layerCount     = 1;
+        res = vkCreateImageView(device, &vi, nullptr, &s_FogVolumeStorageView);
+        if (res == VK_SUCCESS)
+            res = vkCreateImageView(device, &vi, nullptr, &s_FogVolumeSampledView);
+        if (res != VK_SUCCESS)
+        {
+            fprintf(stderr, "[VPT] fog volume: vkCreateImageView failed: %d\n", res);
+            DestroyFogVolume(device);
+            return false;
+        }
+
+        VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        si.magFilter    = VK_FILTER_LINEAR;
+        si.minFilter    = VK_FILTER_LINEAR;
+        si.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.minLod       = 0.0f;
+        si.maxLod       = VK_LOD_CLAMP_NONE;
+        res = vkCreateSampler(device, &si, nullptr, &s_FogVolumeSampler);
+        if (res != VK_SUCCESS)
+        {
+            fprintf(stderr, "[VPT] fog volume: vkCreateSampler failed: %d\n", res);
+            DestroyFogVolume(device);
+            return false;
+        }
+
+        s_FogVolumeGridX  = realSize ? sx : gridX;
+        s_FogVolumeGridY  = realSize ? sy : gridY;
+        s_FogVolumeGridZ  = realSize ? sz : gridZ;
+        s_FogVolumeReady  = realSize;
+        s_FogVolumeLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!realSize)
+            fprintf(stderr, "[VPT] WARN: fog volume fell back to 1x1x1 (fog disabled).\n");
+        else
+            fprintf(stderr, "[VPT] fog volume: %ux%ux%u RGBA16F (%.2f MB)\n",
+                    sx, sy, sz, (double)(sx * sy * sz * 8) / (1024.0 * 1024.0));
+        return true;
+    }
+    return false;
+}
+
+// 3D 体积的 GENERAL→GENERAL barrier（建立 RAW 依赖，不做布局迁移）。
+static void FogVolumeBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFlags dst)
+{
+    if (s_FogVolumeImage == VK_NULL_HANDLE) return;
+    VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.oldLayout = s_FogVolumeLayout;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = s_FogVolumeImage;
+    b.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.baseMipLevel   = 0;
+    b.subresourceRange.levelCount     = 1;
+    b.subresourceRange.baseArrayLayer = 0;
+    b.subresourceRange.layerCount     = 1;
+    b.srcAccessMask = (s_FogVolumeLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0 : src;
+    b.dstAccessMask = dst;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        0, 0, nullptr, 0, nullptr, 1, &b);
+    s_FogVolumeLayout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
 // ImageView 重建统计（诊断用）：Unity 在某些情况下**每帧**都会换 VkImage 句柄
 // （实测 Editor 下 5 张输出图每帧都变），于是每帧都要销毁/重建 view。
 // 这本身不是错误（PT 每帧整图覆写，旧内容丢弃无害），但值得知道发生频率，
@@ -138,7 +324,7 @@ static uint32_t s_ViewHotWindows = 0;   // 连续「每帧换图」的 120 帧�
 
 // ═══════════════════════════════════════════════════════════
 //  PathTrace Camera UBO layout (matches GLSL std140 + row_major)
-//  224 bytes: viewInv + projInv + packed vec4s + light count + spp + fogParams
+//  256 bytes: viewInv + projInv + packed vec4s + light count + spp + fog params
 // ═══════════════════════════════════════════════════════════
 struct PathTraceCameraUBO
 {
@@ -147,23 +333,31 @@ struct PathTraceCameraUBO
     float    posFov[4];          // 16B (xyz=position, w=fov)
     float    jitterNearFar[4];   // 16B (xy=jitter, z=near, w=far)
     int32_t  frameMaxDepth[4];   // 16B (x=frameCount, y=maxDepth)
-    float    ambientPad[4];     // 16B (xyz=ambientColor, w=pad)
+    float    ambientPad[4];      // 16B (xyz=ambientColor, w=pad)
     uint32_t lightCount;         // 4B
     uint32_t samplesPerPixel;    // 4B
     float    envIntensity;       // 4B (HDR env intensity multiplier)
     float    envRotation;        // 4B (HDR env rotation in radians)
     // 208B ~ 224B：体积雾全局参数（与 pt_common.slang CameraUBO 的 fogParams 对齐）
     float    fogParams[4];       // x=enabled, y=debugMode, z=fogBoxCount, w=fogMaxLights
-    // 224B ~ 240B：体积雾 marching 参数
-    float    fogParams2[4];      // x=fogStepSize(米), yzw=预留
-    // Total: 240B
+    // 224B ~ 240B：froxel 参数
+    float    fogParams2[4];      // x=gridZ, y=zNear, z=zFar(米), w=k(分布指数)
+    // 240B ~ 256B：froxel 网格（x/y/ready 由 native 覆写）
+    float    fogParams3[4];      // x=gridX, y=gridY, z=volumeReady, w=预留
+    // 256B ~ 272B：resolve 采样
+    float    fogParams4[4];      // x=minStep(米), y=maxStepsPerSlice, z/w=预留
+    // Total: 272B
 };
-static_assert(sizeof(PathTraceCameraUBO) == 240, "PathTraceCameraUBO must be 240 bytes");
+static_assert(sizeof(PathTraceCameraUBO) == 272, "PathTraceCameraUBO must be 272 bytes");
 static_assert(offsetof(PathTraceCameraUBO, fogParams) == 208,
               "fogParams must start at offset 208 (std140 / shader side)");
 static_assert(offsetof(PathTraceCameraUBO, fogParams2) == 224,
               "fogParams2 must start at offset 224 (std140 / shader side)");
-static_assert(sizeof(VPT_CameraData) == 224, "VPT_CameraData must be 224 bytes (fogParams + fogParams2 last)");
+static_assert(offsetof(PathTraceCameraUBO, fogParams3) == 240,
+              "fogParams3 must start at offset 240 (std140 / shader side)");
+static_assert(offsetof(PathTraceCameraUBO, fogParams4) == 256,
+              "fogParams4 must start at offset 256 (std140 / shader side)");
+static_assert(sizeof(VPT_CameraData) == 256, "VPT_CameraData must be 256 bytes (fogParams3 + fogParams4 last)");
 
 // ═══════════════════════════════════════════════════════════
 //  PathTrace pipeline initialization (Phase 3)
@@ -211,9 +405,9 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         }
     }
 
-    // 1. Descriptor set layout: 21 bindings (19 original + fog image + fog box SSBO)
+    // 1. Descriptor set layout: 23 bindings (21 original + fog 3D volume storage + sampler)
     //    stageFlags = 全部 RT 阶段并集
-    VkDescriptorSetLayoutBinding bindings[21] = {};
+    VkDescriptorSetLayoutBinding bindings[23] = {};
     bindings[0].binding = 0; bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; bindings[0].descriptorCount = 1; bindings[0].stageFlags = kRtDescriptorStages;
     bindings[1].binding = 1; bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[1].descriptorCount = 1; bindings[1].stageFlags = kRtDescriptorStages;
     bindings[2].binding = 2; bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[2].descriptorCount = 1; bindings[2].stageFlags = kRtDescriptorStages;
@@ -239,9 +433,12 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 体积雾合成层（binding 19 = fog 图 rgba16f；binding 20 = 雾盒数组 SSBO）
     bindings[19].binding = 19; bindings[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[19].descriptorCount = 1; bindings[19].stageFlags = kRtDescriptorStages;
     bindings[20].binding = 20; bindings[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[20].descriptorCount = 1; bindings[20].stageFlags = kRtDescriptorStages;
+    // froxel 3D 体积（binding 21 = storage，22 = combined image sampler）
+    bindings[21].binding = 21; bindings[21].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[21].descriptorCount = 1; bindings[21].stageFlags = kRtDescriptorStages;
+    bindings[22].binding = 22; bindings[22].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[22].descriptorCount = 1; bindings[22].stageFlags = kRtDescriptorStages;
 
     VkDescriptorSetLayoutCreateInfo dslCI{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dslCI.bindingCount = 21;
+    dslCI.bindingCount = 23;
     dslCI.pBindings    = bindings;
     VkResult res = vkCreateDescriptorSetLayout(device, &dslCI, nullptr, &s_PathDSLayout);
     if (res != VK_SUCCESS) { Fail("vkCreateDescriptorSetLayout", res); return; }
@@ -261,9 +458,9 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     res = vkCreateShaderModule(device, &smCI, nullptr, &shaderModule);
     if (res != VK_SUCCESS) { Fail("vkCreateShaderModule(PT SPIR-V)", res); return; }
 
-    // 4. Ray tracing pipeline：8 stage / 6 group
-    //    group 顺序必须与 vpt_rt.cpp 的 kGroup* 常量一致。
-    enum StageIndex { eRaygen = 0, eRaygenFog, eMiss, eMissShadow, eClosestHit, eClosestHitShadow, eAnyHit, eAnyHitShadow, eStageCount };
+    // 4. Ray tracing pipeline：9 stage / 7 group
+    //    group 顺序必须与 vpt_rt.h 的 kGroup* 常量一致。
+    enum StageIndex { eRaygen = 0, eRaygenFog, eRaygenMarch, eMiss, eMissShadow, eClosestHit, eClosestHitShadow, eAnyHit, eAnyHitShadow, eStageCount };
     VkPipelineShaderStageCreateInfo stages[eStageCount] = {};
     for (int i = 0; i < eStageCount; i++)
     {
@@ -274,6 +471,8 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     stages[eRaygen].pName           = "rgenMain";
     stages[eRaygenFog].stage        = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     stages[eRaygenFog].pName        = "fogRgen";
+    stages[eRaygenMarch].stage      = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    stages[eRaygenMarch].pName      = "fogMarchRgen";
     stages[eMiss].stage             = VK_SHADER_STAGE_MISS_BIT_KHR;
     stages[eMiss].pName             = "rmissMain";
     stages[eMissShadow].stage       = VK_SHADER_STAGE_MISS_BIT_KHR;
@@ -299,9 +498,12 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 0: raygen（主路径）
     groups[VPTRt::kGroupRaygen].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
     groups[VPTRt::kGroupRaygen].generalShader = eRaygen;
-    // 5: raygen（体积雾，独立第二次 TraceRays 用）
+    // 5: raygen（体积雾 resolve，输出分辨率）
     groups[VPTRt::kGroupFogRaygen].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
     groups[VPTRt::kGroupFogRaygen].generalShader = eRaygenFog;
+    // 6: raygen（每列步进 + 前缀累计，2D extent）
+    groups[VPTRt::kGroupFogMarchRaygen].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+    groups[VPTRt::kGroupFogMarchRaygen].generalShader = eRaygenMarch;
     // 1/2: miss（主路径 / 阴影）
     groups[VPTRt::kGroupMissMain].type          = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
     groups[VPTRt::kGroupMissMain].generalShader = eMiss;
@@ -345,10 +547,10 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 6. Descriptor pool + set（环形，kDescRingSize 套）
     VkDescriptorPoolSize poolSizes[5] = {};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; poolSizes[0].descriptorCount = 1 * kDescRingSize;
-    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[1].descriptorCount = 7 * kDescRingSize;  // 6 图 + fog 图
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[1].descriptorCount = 8 * kDescRingSize;  // 6 图 + fog 图 + 3D 体积
     poolSizes[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             poolSizes[2].descriptorCount = 1 * kDescRingSize;
     poolSizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 7 * kDescRingSize;  // 5 SSBOs + EnvAccel + 雾盒
-    poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = 5 * kDescRingSize;  // 4 tex arrays + 1 HDR env
+    poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = 6 * kDescRingSize;  // 4 tex arrays + 1 HDR env + 3D 体积
 
     VkDescriptorPoolCreateInfo dpCI{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpCI.maxSets       = kDescRingSize;
@@ -399,7 +601,7 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     // 构建指纹：用于在 Unity Console 里确认「当前进程加载的是哪一版 DLL / 内嵌 SPV」。
     // 换 DLL 后没有重启 Unity 时，这里打印的仍然是旧值。
     fprintf(stderr,
-            "[VPT] PathTrace RT pipeline initialized (21 bindings, 8 stages, 6 groups). "
+            "[VPT] PathTrace RT pipeline initialized (23 bindings, 10 stages, 8 groups). "
             "shader SPV = %u bytes.\n",
             g_PathTraceSpv_size);
     fflush(stderr);
@@ -718,6 +920,7 @@ void VPTDispatch::PrepareDispatch(
 
     IUnityGraphicsVulkan* vulkan = VPT_GetUnityVulkan();
     VkDevice device = VPT_GetInstance().device;
+    VkPhysicalDevice gpu = VPT_GetInstance().physicalDevice;
 
     // ── Access 7 Unity RenderTextures as VkImages (ObserveOnly: query handles only) ──
     // 说明：AccessTexture 会进入 Unity 的纹理访问协议，若与渲染线程状态冲突会阻塞，
@@ -736,6 +939,29 @@ void VPTDispatch::PrepareDispatch(
     if (!EnsureImageView(vulkan, device, specGuidePtr, 5)) return;
     VPTTrace::Stage("prepare:AccessTexture(fog)");
     if (!EnsureImageView(vulkan, device, fogPtr, 6)) return;
+
+    // ── froxel 3D 体积：网格 = ceil(输出/tile) × fogVolumeSlices ──
+    // 3D 图由 native 私有持有；C# 暴露 fogVolumeTilePx / fogVolumeSlices / fogVolumeFar。
+    VPTTrace::Stage("prepare:EnsureFogVolume");
+    int32_t reqTile = (int32_t)(cameraData.fogParams3[3] + 0.5f);   // w = tilePx
+    if (reqTile < 2)  reqTile = 8;    // 旧 C# / 未填 → 默认 8
+    if (reqTile > 16) reqTile = 16;
+    uint32_t fogGridX = (uint32_t)((fogWidth  + reqTile - 1) / reqTile);
+    uint32_t fogGridY = (uint32_t)((fogHeight + reqTile - 1) / reqTile);
+    int32_t  reqGridZ = (int32_t)(cameraData.fogParams2[0] + 0.5f);
+    if (reqGridZ < 8)   reqGridZ = 64;    // 旧 C# / 未填 → 默认 64
+    if (reqGridZ > 256) reqGridZ = 256;
+    // 每片最小步长（米）与每片最大步进次数；两项都由 Inspector 暴露。
+    float reqMinStep = cameraData.fogParams4[0];
+    if (!(reqMinStep > 1e-4f)) reqMinStep = 0.5f;     // 旧 C# / 未填 → 默认 0.5 m
+    if (reqMinStep > 16.0f)    reqMinStep = 16.0f;
+    int32_t reqMaxSteps = (int32_t)(cameraData.fogParams4[1] + 0.5f);
+    if (reqMaxSteps < 1)  reqMaxSteps = 8;
+    if (reqMaxSteps > 64) reqMaxSteps = 64;
+    const bool fogVolumeOk = EnsureFogVolume(device, gpu, fogGridX, fogGridY, (uint32_t)reqGridZ);
+    if (!fogVolumeOk)
+        VPTTrace::Line("fog volume not ready (grid %ux%ux%d, tile %d) — resolve will write identity",
+                       fogGridX, fogGridY, reqGridZ, reqTile);
 
     // ── Access 4 Unity Texture2DArrays as VkImages (read) ──
     VPTTrace::Stage("prepare:AccessTextureArray(baseColor)");
@@ -831,11 +1057,20 @@ void VPTDispatch::PrepareDispatch(
     ubo.fogParams[1] = cameraData.fogParams[1];
     ubo.fogParams[2] = float(s_FogBoxCount);
     ubo.fogParams[3] = cameraData.fogParams[3];
-    // marching 参数：x=步长(米), y=几何增长比(1=均匀), z=τ 截断阈值(<=0 关闭)
-    ubo.fogParams2[0] = cameraData.fogParams2[0];
+    // froxel 参数：x=gridZ(实际), y=zNear, z=zFar(米), w=k
+    // gridX/gridY/ready 由 native 覆写（与 3D 图实际尺寸一致，避免两个真相来源）。
+    ubo.fogParams2[0] = (s_FogVolumeImage != VK_NULL_HANDLE) ? float(s_FogVolumeGridZ) : float(reqGridZ);
     ubo.fogParams2[1] = cameraData.fogParams2[1];
     ubo.fogParams2[2] = cameraData.fogParams2[2];
-    ubo.fogParams2[3] = 0.0f;
+    ubo.fogParams2[3] = cameraData.fogParams2[3];
+    ubo.fogParams3[0] = (s_FogVolumeImage != VK_NULL_HANDLE) ? float(s_FogVolumeGridX) : float(fogGridX);
+    ubo.fogParams3[1] = (s_FogVolumeImage != VK_NULL_HANDLE) ? float(s_FogVolumeGridY) : float(fogGridY);
+    ubo.fogParams3[2] = s_FogVolumeReady ? 1.0f : 0.0f;
+    ubo.fogParams3[3] = float(reqTile);   // 调试/日志用；shader 不读
+    ubo.fogParams4[0] = reqMinStep;          // 每片最小步长（米）
+    ubo.fogParams4[1] = float(reqMaxSteps);  // 每片最大步进次数
+    ubo.fogParams4[2] = cameraData.fogParams4[2];  // 列终点取法：0=最远命中 / 1=最近命中
+    ubo.fogParams4[3] = cameraData.fogParams4[3];  // 1=调试：忽略几何深度，全列积到远平面
     if (VPTScene::GetLightBuffer() == VK_NULL_HANDLE)
         ubo.lightCount = 0;
     memcpy(s_PathUBOMapped, &ubo, sizeof(PathTraceCameraUBO));
@@ -909,13 +1144,27 @@ void VPTDispatch::PrepareDispatch(
     fogBoxInfo.offset = 0;
     fogBoxInfo.range  = VK_WHOLE_SIZE;
 
+    // ── froxel 3D 体积（binding 21 = storage，22 = sampled）──
+    if (s_FogVolumeImage == VK_NULL_HANDLE)
+    {
+        fprintf(stderr, "[VPT] PrepareDispatch: fog 3D volume unavailable — dispatch skipped.\n");
+        return;
+    }
+    VkDescriptorImageInfo fogVolStorageInfo{};
+    fogVolStorageInfo.imageView   = s_FogVolumeStorageView;
+    fogVolStorageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorImageInfo fogVolSampledInfo{};
+    fogVolSampledInfo.sampler     = s_FogVolumeSampler;
+    fogVolSampledInfo.imageView   = s_FogVolumeSampledView;
+    fogVolSampledInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
     // ── 环形推进：本帧用下一套 descriptor set ──
     // 上一帧/上上帧的那几套可能还被 pending 的命令缓冲引用，绝对不能改写它们，
     // 否则验证层报 VUID-vkUpdateDescriptorSets-None-03047（BUG-002）。
     s_PathDescSet = s_PathDescSets[s_DescRingCursor % kDescRingSize];
     s_DescRingCursor++;
 
-    VkWriteDescriptorSet writes[21] = {};
+    VkWriteDescriptorSet writes[23] = {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].pNext = &asInfo;
     writes[0].dstSet = s_PathDescSet;
@@ -999,29 +1248,44 @@ void VPTDispatch::PrepareDispatch(
     writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[18].pBufferInfo = &fogBoxInfo;
 
-    // binding 16/17: HDR env texture + EnvAccel SSBO（占用数组下标 19/20）
+    // binding 21/22: froxel 3D 体积（无条件写；image/view/sampler 在 EnsureFogVolume 里保证非空）
+    writes[19].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[19].dstSet = s_PathDescSet;
+    writes[19].dstBinding = 21;
+    writes[19].descriptorCount = 1;
+    writes[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[19].pImageInfo = &fogVolStorageInfo;
+
+    writes[20].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[20].dstSet = s_PathDescSet;
+    writes[20].dstBinding = 22;
+    writes[20].descriptorCount = 1;
+    writes[20].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[20].pImageInfo = &fogVolSampledInfo;
+
+    // binding 16/17: HDR env texture + EnvAccel SSBO（占用数组下标 21/22）
     // 始终写入：未上传 HDR 时绑的是 VPTEnv 的占位资源；只有占位资源创建失败
-    // （句柄为 null）才退回只写前 19 个（雾的两个描述符仍然有效），避免给
+    // （句柄为 null）才退回只写前 21 个（雾的 4 个描述符仍然有效），避免给
     // vkUpdateDescriptorSets 传空句柄。
-    uint32_t writeCount = 19;
+    uint32_t writeCount = 21;
     if (envImgInfo.imageView != VK_NULL_HANDLE && envImgInfo.sampler != VK_NULL_HANDLE
         && envAccelInfo.buffer != VK_NULL_HANDLE)
     {
-        writes[19].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[19].dstSet = s_PathDescSet;
-        writes[19].dstBinding = 16;
-        writes[19].descriptorCount = 1;
-        writes[19].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[19].pImageInfo = &envImgInfo;
+        writes[21].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[21].dstSet = s_PathDescSet;
+        writes[21].dstBinding = 16;
+        writes[21].descriptorCount = 1;
+        writes[21].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[21].pImageInfo = &envImgInfo;
 
-        writes[20].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[20].dstSet = s_PathDescSet;
-        writes[20].dstBinding = 17;
-        writes[20].descriptorCount = 1;
-        writes[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[20].pBufferInfo = &envAccelInfo;
+        writes[22].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[22].dstSet = s_PathDescSet;
+        writes[22].dstBinding = 17;
+        writes[22].descriptorCount = 1;
+        writes[22].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[22].pBufferInfo = &envAccelInfo;
 
-        writeCount = 21;
+        writeCount = 23;
     }
     else
     {
@@ -1042,6 +1306,9 @@ void VPTDispatch::PrepareDispatch(
     // 雾 pass 的 extent 取雾图尺寸（= 输出分辨率），与 PT 的渲染分辨率不同（方案 §5.1）
     s_PendingFogWidth  = fogWidth;
     s_PendingFogHeight = fogHeight;
+    s_FogMarchEnabled = (cameraData.fogParams[0] > 0.5f)
+                      && (s_FogBoxCount > 0)
+                      && s_FogVolumeReady;
     s_DispatchPending = true;
 }
 
@@ -1340,17 +1607,15 @@ void VPTDispatch::RenderCallback(int eventID)
         (uint32_t)s_PendingWidth, (uint32_t)s_PendingHeight, 1u);
     VPTTrace::Stage("dispatch:trace-rays-recorded");
 
-    // ── Trace rays #2: 体积雾（独立 raygen，输出分辨率）──
-    // 与主 PT 共用 pipeline / 描述符集 / miss / hit region，只把 raygen region 的
-    // deviceAddress 偏移到 fogRgen 那条**记录**（kRaygenRecordFog），extent 换成雾图尺寸。
-    // ⚠ 偏移量是 记录下标 × stride，不是 group 下标（两套编号不同，见 vpt_rt.h）。
-    // 它写在同一个 barrier 区间内，所以 barrier 2 一起覆盖（方案 §5.5）。
+    // ── Trace rays #2..4: froxel 体积雾 ──
+    // inject（3D extent）→ integrate（列前缀积分）→ resolve（输出分辨率）。
+    // 三趟共用 pipeline / 描述符集 / miss / hit region，只换 raygen 记录偏移。
+    // ⚠ 偏移量是 记录下标 × stride，不是 group 下标（见 vpt_rt.h）。
     if (s_PendingFogWidth > 0 && s_PendingFogHeight > 0)
     {
-        // ★ S2 起雾 raygen 要读 PT 刚写出的 gbuffer0.w（首命中距离，用来截断段长）：
-        //   两条 TraceRays 之间必须有 RAW 依赖，否则雾读到的是上一帧/未定义的深度
-        //   （表现为透视错误的软边、甚至整屏 T 抖动）。同布局 GENERAL→GENERAL 的
-        //   image barrier 就够：只建立执行顺序 + 写可见性，不做布局迁移。
+        // ★ fogRgen(resolve) 要读 PT 刚写出的 gbuffer0.w（首命中距离，用来截断段长）：
+        //   两条 TraceRays 之间必须有 RAW 依赖，否则雾读到的是上一帧/未定义的深度。
+        //   同布局 GENERAL→GENERAL 的 image barrier 就够：只建立执行顺序 + 写可见性。
         VPTTrace::Stage("dispatch:barrier-fog-reads-gbuffer");
         VkImageMemoryBarrier gbufRAW{};
         gbufRAW.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1370,6 +1635,26 @@ void VPTDispatch::RenderCallback(int eventID)
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
             0, 0, nullptr, 0, nullptr, 1, &gbufRAW);
+
+        if (s_FogMarchEnabled)
+        {
+            // 上一帧 resolve 读过 → 本帧 march 写；首帧是 UNDEFINED→GENERAL
+            VPTTrace::Stage("dispatch:fog-volume-read-to-write");
+            FogVolumeBarrier(cmd, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+            VPTTrace::Stage("dispatch:fog-march");
+            VkStridedDeviceAddressRegionKHR marchRegion{
+                s_PathSbt.raygen.deviceAddress
+                    + (VkDeviceAddress)s_PathSbt.raygen.stride * VPTRt::kRaygenRecordFogMarch,
+                s_PathSbt.raygen.stride,
+                s_PathSbt.raygen.stride };
+            VPTRt::CmdTraceRays()(cmd,
+                &marchRegion, &missRegion, &hitRegion, &callableRegion,
+                s_FogVolumeGridX, s_FogVolumeGridY, 1u);
+
+            // march 写的是**累计量**；resolve 只读 → 一次 WRITE→READ barrier。
+            FogVolumeBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
 
         VPTTrace::Stage("dispatch:trace-rays-fog");
         VkStridedDeviceAddressRegionKHR fogRaygenRegion{
@@ -1453,6 +1738,12 @@ void VPTDispatch::DestroyPathTracePipeline(VkDevice device)
     if (s_FogBoxBuffer) { vkDestroyBuffer(device, s_FogBoxBuffer, nullptr); s_FogBoxBuffer = VK_NULL_HANDLE; }
     if (s_FogBoxMemory) { vkFreeMemory(device, s_FogBoxMemory, nullptr); s_FogBoxMemory = VK_NULL_HANDLE; }
     s_FogBoxCount = 0;
+    s_FogMarchEnabled = false;
+
+    // froxel 3D 体积（binding 21/22）
+    DestroyFogVolume(device);
+    s_FogVolumeFormatChecked = false;
+    s_FogVolumeFormatOk = false;
 
     // SBT 与 pipeline 同生共死：先 SBT 后 pipeline
     VPTRt::DestroyBindingTable(device, s_PathSbt);

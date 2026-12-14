@@ -278,6 +278,7 @@ bool CreateBindingTable(VkDevice device, VkPhysicalDevice gpu, VkPipeline pipeli
 
     copyRecord(raygenOffset, kRaygenRecordMain, raygenStride, kGroupRaygen);
     copyRecord(raygenOffset, kRaygenRecordFog,  raygenStride, kGroupFogRaygen);
+    copyRecord(raygenOffset, kRaygenRecordFogMarch, raygenStride, kGroupFogMarchRaygen);
     copyRecord(missOffset,   0, stride,       kGroupMissMain);
     copyRecord(missOffset,   1, stride,       kGroupMissShadow);
     copyRecord(hitOffset,    0, stride,       kGroupHitMain);

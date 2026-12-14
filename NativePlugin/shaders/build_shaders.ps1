@@ -83,7 +83,7 @@ $dis = Join-Path (Split-Path -Parent $Slangc) "spirv-dis.exe"
 if (Test-Path $dis) {
     $entryPoints = & "$dis" $spv | Select-String "OpEntryPoint" |
         ForEach-Object { if ($_ -match 'OpEntryPoint \w+ %(\w+) "([^"]+)"') { $matches[2] } }
-    $expected = @("rgenMain", "fogRgen", "rmissMain", "rmissShadow", "rchitMain", "rahitMain", "rchitShadow", "rahitShadow")
+    $expected = @("rgenMain", "fogRgen", "fogMarchRgen", "rmissMain", "rmissShadow", "rchitMain", "rahitMain", "rchitShadow", "rahitShadow")
     $missing  = $expected | Where-Object { $entryPoints -notcontains $_ }
     if ($missing) {
         throw "missing entry point(s) in SPIR-V: $($missing -join ', '). Did you drop -fvk-use-entrypoint-name?"

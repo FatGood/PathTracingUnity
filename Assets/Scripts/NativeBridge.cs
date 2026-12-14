@@ -608,9 +608,15 @@ public static class NativeBridge
         /// <summary>体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写）, w=maxLights</summary>
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
         public float[] fogParams;
-        /// <summary>体积雾 marching 参数：x=stepSize（米），yzw=预留</summary>
+        /// <summary>froxel 参数：x=gridZ（3D 深度分辨率）, y=zNear, z=zFar(fogVolumeFar), w=k</summary>
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
         public float[] fogParams2;
+        /// <summary>froxel 网格：x=gridX, y=gridY, z=volumeReady（均由 native 覆写），w=预留</summary>
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+        public float[] fogParams3;
+        /// <summary>march 参数：x=minStep(米), y=maxStepsPerSlice, z/w=预留</summary>
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+        public float[] fogParams4;
     }
 
     /// <summary>
@@ -625,8 +631,8 @@ public static class NativeBridge
             Debug.LogError($"[NativeBridge] VPT_FogBox size {fogBoxSize} != 48 — C#/C++ 布局不一致！");
 
         int camSize = Marshal.SizeOf<VPT_CameraData>();
-        if (camSize != 224)
-            Debug.LogError($"[NativeBridge] VPT_CameraData size {camSize} != 224 — C#/C++ 布局不一致！");
+        if (camSize != 256)
+            Debug.LogError($"[NativeBridge] VPT_CameraData size {camSize} != 256 — C#/C++ 布局不一致！");
     }
 
     // ── 便捷方法: 场景数据推送 ──────────────────────────

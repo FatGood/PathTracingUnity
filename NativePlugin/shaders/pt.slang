@@ -2,21 +2,22 @@
 //  VulkanPathTracePlugin — pt.slang
 //
 //  Ray Tracing Pipeline 版全场景路径追踪：
-//    raygen        2 个：rgenMain（每像素 / 每 sample / 每弹射的迭代循环 + 全部着色）
-//                        fogRgen（体积雾合成层，输出分辨率，独立第二次 TraceRays）
+//    raygen        3 个：rgenMain（每像素 / 每 sample / 每弹射的迭代循环 + 全部着色）
+//                        fogRgen（体积雾 resolve：解析 T + 累计 S 单采，输出分辨率）
+//                        fogMarchRgen（体积雾 marching：每列逐片步进 + 前缀累计，2D extent）
 //    miss          2 个：天空/环境（rmissMain）、空体穿透（rmissShadow）
 //    closest-hit   2 个：主路径只回写命中记录（rchitMain）；阴影被挡置 0（rchitShadow）
 //    any-hit       2 个：镂空 alpha cutout（rahitMain）；阴影逐层 Beer + 透射（rahitShadow）
 //
 //  SBT：maxPipelineRayRecursionDepth = 1（阴影光线从 raygen 发出，不在 CH 里递归）
-//       raygen0=rgenMain / raygen1=fogRgen / miss0 / miss1 +
-//       hit group 0（CH+AH）/ hit group 1（CH+AH）
+//       raygen0=rgenMain / raygen1=fogRgen / raygen2=fogMarchRgen
+//       miss0 / miss1 + hit group 0（CH+AH）/ hit group 1（CH+AH）
 //       TraceRay 的 sbtOffset 直接选 group：主路径 0 / 阴影 1
 //
 //  ｜编译（由 build_shaders.ps1 执行，版本与参数都固定在那里）：
 //    slangc pt.slang -target spirv -profile sm_6_6+spirv_1_4 -fvk-use-entrypoint-name
 //           -O0 -emit-spirv-directly -o pt.spv
-//  ⚠ 必须 -fvk-use-entrypoint-name，否则 8 个入口名被修饰，pName 找不到。
+//  ⚠ 必须 -fvk-use-entrypoint-name，否则 9 个入口名被修饰，pName 找不到。
 //  ⚠ 不要加 -force-glsl-scalar-layout：会改掉 224B UBO 与 SSBO 的布局。
 // ══════════════════════════════════════════════════════════════
 
@@ -414,30 +415,28 @@ void rgenMain()
 }
 
 // ══════════════════════════════════════════════════════════════
-//  Ray generation — 体积雾合成层（AABB 雾盒）
+//  体积雾 froxel：march（每列步进 + 前缀累计） → resolve（单采）
 //
-//  独立入口 + 独立第二次 TraceRays：dispatch 尺寸 = **雾图尺寸 = 输出分辨率**
-//  （1025×577），而不是 rgenMain 的渲染分辨率。这就是「全分辨率解析、不进 RR」的落地方式。
+//  T 仍是逐像素解析（exp(-Σσt·L)）；S 是 3D 体积里的**累计量**：
+//    march  ：每列从 zNear 走到该列 gbuffer 的最大命中距离；逐 slice 求片内
+//             有效 span（与雾盒求交），按 clamp(ceil(span/minStep), 1, maxStepsPerSlice)
+//             步进，边步进边做 S/T 前缀累加，texel 写「到该片后边界」的累计量；
+//    resolve：每像素按 tFogEnd 取一次累计 S（含半片偏移）+ 解析 T → fogRT (S,T)。
 //
-//  输出打包（rgba16f）：
-//    rgb = 单次散射 S
-//    a   = 透射 T
-//  合成公式（PostGraph 的 FogComposite pass）：C_out = C_in · T + S
+//  fogVolume（rgba16f）：xyz = (gridX, gridY, gridZ)
+//    rgb = 累计 S（radiance），a = 该片累计 T（仅供调试，resolve 不用）
 //
-//  ⚠ 每帧无条件执行：无雾 / 关闭时写 (0,0,0,1)，合成端恒为恒等操作。
-//    恒等性由**数据**保证，所以关雾不需要跨层同步开关，也不会读到上一帧的雾图（§5.4）。
-//
-//  阶段：S1 = 只写恒等值（资源通路）；S2 = 相机射线 + 段裁剪 + 纯吸收（S=0）；
-//        S3 = 太阳单次散射；S4 = 全部光源；S6 = 重叠盒精确分段。
+//  fogVolumeFar（fogParams2.z）之外不渲染；resolve 的 T 也只积到
+//  tFogEnd = min(表面距离, zFar/cosθ)。
 // ══════════════════════════════════════════════════════════════
 
 // 射线-AABB 求交的 slab 区间（6 次 slab）。
 // rd 分量为 0 时 1/rd = ±inf：射线在 slab 外会得到 t1 < t0（判无交），
 // 在 slab 内则 ±inf 不参与 min/max 的收敛 —— 不需要额外分支。
-bool RayBoxInterval(float3 ro, float3 rd, float3 mn, float3 mx,
-                    out float t0, out float t1)
+// 热路径（resolve 的每 tap τ）把 1/rd 提到循环外，用 *Inv 版本避免重复除法。
+bool RayBoxIntervalInv(float3 ro, float3 inv, float3 mn, float3 mx,
+                       out float t0, out float t1)
 {
-    float3 inv = 1.0f / rd;
     float3 a   = (mn - ro) * inv;
     float3 b   = (mx - ro) * inv;
     float3 lo  = min(a, b);
@@ -445,6 +444,12 @@ bool RayBoxInterval(float3 ro, float3 rd, float3 mn, float3 mx,
     t0 = max(max(lo.x, lo.y), lo.z);
     t1 = min(min(hi.x, hi.y), hi.z);
     return t1 > t0;
+}
+
+bool RayBoxInterval(float3 ro, float3 rd, float3 mn, float3 mx,
+                    out float t0, out float t1)
+{
+    return RayBoxIntervalInv(ro, 1.0f / rd, mn, mx, t0, t1);
 }
 
 // 从 G-buffer（**渲染分辨率**）双线性取 hitT（世界单位射线距离，miss 时为 0）。
@@ -483,50 +488,254 @@ float HGPhase(float cosTheta, float g)
     return (1.0f - g2) / (4.0f * PI * pow(d, 1.5f));
 }
 
-// P 在盒内时，沿 dir 走到盒出口的距离（6 个面里最早离开的那个）。
-// 用于 §4.5 的「光侧透射」：采样点到光源的那一段也在雾里，必须乘掉，
-// 否则靠近光源的光束不会变暗（整条光束亮度是平的，非常假）。
-float BoxExitDistance(float3 p, float3 dir, float3 mn, float3 mx)
+// ── march：2D raygen，extent = (gridX, gridY, 1)，每线程一列 ─────
+// 线程 (u,v) 负责这一列：从 zNear 走到该列 gbuffer 的**最大**命中距离，
+// 逐 slice 步进，并把「相机 → 该片后边界」的累计入散射写进 texel (u,v,i)。
+//
+// 片内步进次数 = clamp(ceil(span / minStep), 1, maxStepsPerSlice)：
+//   span = 该片在射线距离上与所有雾盒区间的交集长度；不在盒内的片 0 步，
+//   直接复制上一片的累计量（尾部也靠这条复制，保证三线性采样不越界）。
+//
+// 为什么不是 compute：阴影可见性靠 TraceRay，compute 里没有 TraceRay
+// （ray query 是另一套后端，本工程已切到 RT pipeline）。
+[shader("raygeneration")]
+void fogMarchRgen()
 {
-    float3 inv = 1.0f / dir;
-    float3 a   = (mn - p) * inv;
-    float3 b   = (mx - p) * inv;
-    float3 hi  = max(a, b);                       // 每个轴离开 slab 的距离
-    return max(min(min(hi.x, hi.y), hi.z), 0.0f); // 最早离开的面就是盒出口
+    uint2 c = DispatchRaysIndex().xy;
+    uint  gridZ  = max((uint)cam.fogParams2.x, 1u);
+    uint2 gridXY = uint2((uint)cam.fogParams3.x, (uint)cam.fogParams3.y);
+    if (any(c >= gridXY)) return;
+
+    float minStep  = max(cam.fogParams4.x, 1e-3f);
+    uint  maxSteps = (uint)clamp(cam.fogParams4.y, 1.0f, 64.0f);
+    uint  boxCount = (uint)clamp(cam.fogParams.z, 0.0f, (float)MAX_FOG_BOXES);
+    uint  lightCap = (uint)clamp(cam.fogParams.w, 0.0f, 8.0f);
+    uint  lightN   = min(cam.lightCount, 64u);
+
+    // 列中心射线（与旧 inject 的 froxel 列同一套 uv，列与像素的对应关系不变）
+    float2 uv  = (float2(c) + 0.5f) / float2(gridXY);
+    float2 ndc = uv * 2.0f - 1.0f;
+    ndc.y      = -ndc.y;
+    float4 target = mul(cam.projInv, float4(ndc, 1.0f, 1.0f));
+    float3 dir  = normalize(mul(cam.viewInv, float4(target.xyz, 0.0f)).xyz);
+    float3 fwd  = normalize(mul(cam.viewInv, float4(0.0f, 0.0f, -1.0f, 0.0f)).xyz);
+    float3 ro   = cam.posFov.xyz;
+    float  cosT = max(dot(dir, fwd), 1e-4f);
+    float3 invD = 1.0f / dir;
+    float  farP = cam.jitterNearFar.w;
+
+    // ── 列终点：tile 内最大 hitT ──
+    // 一列覆盖 tile×tile 个输出像素，深度不唯一（8×8 = 64 个值）。
+    // 取 max 对所有像素都安全：任何像素的 w 都 ≤ max，采样不会落到没步进的片；
+    // 取 min 会把同 tile 远处的雾整段切掉（按 tile 的「雾墙」）。
+    uint fogW = 0u, fogH = 0u;
+    fogImg.GetDimensions(fogW, fogH);
+    uint gw = 0u, gh = 0u;
+    gbufferPosDepth.GetDimensions(gw, gh);
+    int2   gSize = int2(gw, gh);
+    uint   tile  = (uint)max(cam.fogParams3.w, 1.0f);
+    float  maxHit = 0.0f;       // tile 内最远命中
+    float  minHit = farP;       // tile 内最近命中（fogDepthMode=1 用）
+    bool   anyMiss = false;
+    for (uint ty = 0u; ty < tile; ty++)
+    {
+        uint py = c.y * tile + ty;
+        if (py >= fogH) break;
+        for (uint tx = 0u; tx < tile; tx++)
+        {
+            uint px = c.x * tile + tx;
+            if (px >= fogW) break;
+            uint2  dst     = storeCoordFromPixel(uint2(px, py), fogH);
+            float2 uvStore = (float2(dst) + 0.5f) / float2(fogW, fogH);
+            float  h       = FetchHitT(uvStore, gSize);
+            if (h <= 0.0f) anyMiss = true;      // 天空 / 未命中
+            else { maxHit = max(maxHit, h); minHit = min(minHit, h); }
+        }
+    }
+
+    // 列的积分终点：
+    //   0 = 最远命中（默认）——远像素才拿得到足够的雾；代价是表面所在那片会多走 ≤1 片，
+    //       且「近列」的尾部复制值会混进跨列采样的远景像素（轮廓暗边）。
+    //   1 = 最近命中（实验）——整列掐在 tile 内最近的表面，消除表面之后的那一片；
+    //       代价是同 tile 的远景像素（窗外/天空）只有到最近表面为止的雾。
+    // 调试 w>0.5（fogFullRange）：完全忽略几何深度，所有列都积到 fogVolumeFar。
+    //   → 列与列在同一个 w 上完全一致（没有 tile 截断、没有尾部复制的混入）。
+    //   用来一刀切开「列间不一致」和「玻璃深度语义 / 窗前散射」。
+    float repHit = (cam.fogParams4.z > 0.5f) ? minHit : (anyMiss ? farP : maxHit);
+    if (cam.fogParams4.w > 0.5f) repHit = 1e30f;
+    float tEnd = min(repHit, cam.fogParams2.z / cosT);   // 体积远平面也截断
+
+    float3 S = float3(0.0f);
+    float  T = 1.0f;
+    float  z0 = SliceToViewZ(0.0f);
+
+    for (uint i = 0u; i < gridZ; i++)
+    {
+        float z1 = SliceToViewZ(float(i + 1u) / float(gridZ));
+        float t0 = z0 / cosT;
+        float t1 = z1 / cosT;
+        z0 = z1;
+
+        // 本列的代表深度：表面所在的那一片只走到 hit，不再往后多积一片的雾
+        float tCap = min(t1, tEnd);
+        if (t0 < tCap && boxCount > 0u)
+        {
+            float3 S0 = S;               // 片起点累计量（表面截断时用来外推）
+            // 该片与所有雾盒区间的交集：span 定步数，[lo,hi] 是步进范围
+            float span = 0.0f;
+            float lo = 1e30f, hi = -1e30f;
+            for (uint bi = 0u; bi < boxCount; bi++)
+            {
+                VPT_FogBox b = fogBoxes[bi];
+                if (b.mn.w <= 0.0f) continue;
+                float a0, a1;
+                if (!RayBoxIntervalInv(ro, invD, b.mn.xyz, b.mx.xyz, a0, a1)) continue;
+                float s0 = max(a0, t0);
+                float s1 = min(a1, tCap);
+                if (s1 > s0) { span += s1 - s0; lo = min(lo, s0); hi = max(hi, s1); }
+            }
+
+            if (span > 0.0f)
+            {
+                // 步数按**有效长度** span 定，步进铺在 [lo,hi]（多盒之间的空隙由
+                // 逐点盒测试判空）；单盒时 lo/hi 就是片内有效段，完全精确。
+                float n  = clamp(ceil(span / minStep), 1.0f, float(maxSteps));
+                float dt = (hi - lo) / n;
+
+                for (uint k = 0u; k < uint(n); k++)
+                {
+                    float  t = lo + (float(k) + 0.5f) * dt;
+                    float3 P = ro + dir * t;
+
+                    // 1) 介质：多盒叠加
+                    float  sigmaT = 0.0f;
+                    float3 sigmaS = float3(0.0f);
+                    float  gNum   = 0.0f;
+                    for (uint bi = 0u; bi < boxCount; bi++)
+                    {
+                        VPT_FogBox b = fogBoxes[bi];
+                        if (any(P < b.mn.xyz) || any(P > b.mx.xyz)) continue;
+                        sigmaT += b.mn.w;
+                        sigmaS += max(b.albedo.rgb, float3(0.0f)) * b.mn.w;
+                        gNum   += b.mn.w * b.mx.w;
+                    }
+                    if (sigmaT <= 0.0f) continue;        // 空隙：T 不变
+
+                    float g = gNum / sigmaT;
+
+                    // 2) 每盏灯：1 条阴影透射 + 多盒光侧光深（与旧 inject 同一套）
+                    float3 Ls = float3(0.0f);
+                    uint   used = 0u;
+                    for (uint li = 0u; li < lightN && used < lightCap; li++)
+                    {
+                        VPT_Light Lt = lights[li];
+                        const bool isDir = (Lt.type == 1u);
+
+                        float3 toL    = float3(0.0f, 0.0f, 0.0f);
+                        float3 Lcolor = float3(0.0f);
+                        float  maxT   = 1e34f;
+                        float  phase  = 0.0f;
+
+                        if (isDir)
+                        {
+                            // positionOrDir 是「点→光源」的单位向量（LightManager 写的是 -forward）。
+                            float3 ldir = Lt.positionOrDir;
+                            float  l2   = dot(ldir, ldir);
+                            if (l2 < 1e-8f) continue;
+                            toL    = ldir * rsqrt(l2);
+                            Lcolor = Lt.color;
+                            phase  = HGPhase(clamp(dot(toL, dir), -1.0f, 1.0f), g);
+                        }
+                        else
+                        {
+                            float3 d    = Lt.positionOrDir - P;
+                            float  dist = max(sqrt(dot(d, d)), 1e-2f);   // 距离 → 0 的 firefly 保护
+                            toL = d / dist;
+
+                            float atten = 1.0f;
+                            if (Lt.range < 1e33f)
+                            {
+                                float rr = dist / max(Lt.range, 1e-4f);
+                                atten = max(0.0f, 1.0f - rr * rr);
+                            }
+                            Lcolor = (atten > 0.0f) ? Lt.color * (atten / (dist * dist)) : float3(0.0f);
+                            phase  = HGPhase(clamp(dot(toL, dir), -1.0f, 1.0f), g);
+                            maxT   = dist;                               // 只关心到光源为止的遮挡
+                        }
+                        used++;
+
+                        // 光侧光深：沿「步进点 → 光源」对所有盒求和（重叠区正确）
+                        float3 invToL = 1.0f / toL;
+                        float tauL = 0.0f;
+                        for (uint j = 0u; j < boxCount; j++)
+                        {
+                            float a0, a1;
+                            if (!RayBoxIntervalInv(P, invToL, fogBoxes[j].mn.xyz, fogBoxes[j].mx.xyz, a0, a1)) continue;
+                            float loL = max(a0, 0.0f), hiL = min(a1, maxT);
+                            if (hiL > loL) tauL += fogBoxes[j].mn.w * (hiL - loL);
+                        }
+
+                        float3 vis = float3(0.0f);
+                        if (Lcolor.x > 0.0f || Lcolor.y > 0.0f || Lcolor.z > 0.0f)
+                            vis = traceShadowTransmission(P, toL, maxT, false, float3(0.0f));
+
+                        Ls += sigmaS * phase * vis * exp(-tauL) * Lcolor;   // radiance / m
+                    }
+
+                    S += T * Ls * dt;
+                    T *= exp(-sigmaT * dt);
+                }
+            }
+
+            // 这一片被表面截断（tEnd 落在片内）且截断点仍在雾里：把片内平均密度
+            // 外推到片尾，让三线性重建在 tEnd 处正好等于 S(tEnd)，同时不把「表面之后」
+            // 的雾带进来。若盒子在表面之前就结束了（hi < tCap），外推会把雾延伸到盒外，
+            // 所以那种情况保持原值（代价是表面附近最多欠一片的雾）。
+            if (tCap < t1 && tCap > t0 && hi >= tCap - 1e-4f)
+            {
+                float k = (t1 - t0) / (tCap - t0);
+                S = S0 + (S - S0) * k;
+            }
+        }
+
+        // 写「到 b_{i+1}」的累计量；t0 ≥ tEnd 的片落在这里 = 尾部复制
+        fogVolume[uint3(c, i)] = float4(S, T);
+    }
 }
 
+// ── resolve：输出分辨率 raygen，写 fogRT (rgb=S, a=T) ─────────
+// T 逐像素解析；S 只按 tFogEnd 在累计体积里取一次（含半片偏移）。
 [shader("raygeneration")]
 void fogRgen()
 {
     uint2 pixel = DispatchRaysIndex().xy;
     uint fogW = 0u, fogH = 0u;
     fogImg.GetDimensions(fogW, fogH);
-    if (pixel.x >= fogW || pixel.y >= fogH) return;   // 防御：extent 大于图时的越界写
+    if (pixel.x >= fogW || pixel.y >= fogH) return;
 
-    // 存储坐标（Y 翻转）：与 PT 的 output/gbuffer 同一套约定
     uint2 dstCoord = storeCoordFromPixel(pixel, fogH);
-
-    // 恒等值：(S=0, T=1) ⇒ C_out = C_in
     const float4 IDENTITY = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-    // ── 开关 / 无盒：直接写恒等（回滚开关就是 fogEnabled=0）──
-    if (cam.fogParams.x <= 0.5f) { fogImg[dstCoord] = IDENTITY; return; }
     uint boxCount = (uint)clamp(cam.fogParams.z, 0.0f, (float)MAX_FOG_BOXES);
-    if (boxCount == 0u) { fogImg[dstCoord] = IDENTITY; return; }
+    if (cam.fogParams.x <= 0.5f || boxCount == 0u || cam.fogParams3.z <= 0.5f)
+    {
+        fogImg[dstCoord] = IDENTITY;
+        return;
+    }
 
-    // ── 1. 相机射线（输出分辨率，**不加 jitter**：雾是解析层，抖动只会让边缘爬）──
+    // 相机射线（输出分辨率，无 jitter）
     float2 uv  = (float2(pixel) + 0.5f) / float2(fogW, fogH);
     float2 ndc = uv * 2.0f - 1.0f;
-    ndc.y      = -ndc.y;                                  // 与 rgenMain 完全一致
+    ndc.y      = -ndc.y;
     float4 target = mul(cam.projInv, float4(ndc, 1.0f, 1.0f));
     float3 rayDir = normalize(mul(cam.viewInv, float4(target.xyz, 0.0f)).xyz);
     float3 rayOrg = cam.posFov.xyz;
+    float3 camFwd = normalize(mul(cam.viewInv, float4(0.0f, 0.0f, -1.0f, 0.0f)).xyz);
+    float3 invRayDir = 1.0f / rayDir;
+    float  farPlane = cam.jitterNearFar.w;
 
-    float farPlane = cam.jitterNearFar.w;
-
-    // ── 2. 段终点：G-buffer 首命中距离；miss（w==0）当作 farPlane ──
-    //   gbuffer0 在 PT miss 时写 (0,0,0,0)，所以 0 只能解释为「无表面」。
-    int2   gSize   = int2(0, 0);
+    // 段终点：G-buffer 首命中距离；miss 当作 farPlane
+    int2 gSize = int2(0, 0);
     {
         uint gw = 0u, gh = 0u;
         gbufferPosDepth.GetDimensions(gw, gh);
@@ -536,24 +745,14 @@ void fogRgen()
     float  hitT    = FetchHitT(uvStore, gSize);
     float  tEnd    = (hitT > 0.0f) ? min(hitT, farPlane) : farPlane;
 
-    // ── 3. 逐盒：段裁剪 → 消光（S2） + 方向光单次散射（S3）──
-    //   T = exp(-Σ σt_i·L_i)   —— 重叠区按 τ 相加（决策 ⑥），精确分段在 S6
-    //   S = Σ_boxes Σ_dirLights vis · T_light · σs · p_HG(θ) · L_sun · (1-T_i)/σt_i
-    //       σs = σt·albedo ⇒ σs·(1-T)/σt = albedo·(1-T)：
-    //       不需要除以 σt，也就不存在 §4.6 的 0/0 兜底 —— σt→0 时 (1-T)→0，
-    //       自动退化到光学薄极限（亮度 ∝ 弦长）。
-    //   v1 不做盒与盒之间的互相衰减：每个盒按自己的段独立积分（§9-⑧ 已知近似）。
-    float  opticalDepth = 0.0f;
-    float3 scatterS     = float3(0.0f);
+    // fogVolumeFar 之外不渲染：T 与 S 都夹到 tFogEnd
+    float cosT    = max(dot(rayDir, camFwd), 1e-4f);
+    float tFar    = cam.fogParams2.z / cosT;
+    float tFogEnd = min(tEnd, tFar);
 
-    // fogMaxLights：本帧最多参与计算的光源数（方向光 + 点光一起计数，按 lights[] 顺序取前 N 盏）
-    uint lightCap = (uint)clamp(cam.fogParams.w, 0.0f, 8.0f);
-    uint lightN   = min(cam.lightCount, 64u);
-    // marching 参数（Inspector → UBO fogParams2）：
-    //   x = 步长(米)；y/z 预留给"步长调度"类优化，当前必须传中性值（1.0 / 0）。
-    // A(τ 截断) + C(几何递增步长) 曾在此实现，因观感不佳已回退（doc §14.6），死代码一并删除。
-    float stepSize = max(cam.fogParams2.x, 0.005f);
-
+    // 解析 T（多盒 τ 相加；只积到 tFogEnd），同时记下第一个盒入口 tMed0
+    float opticalDepth = 0.0f;
+    float tMed0 = 1e30f;
     for (uint i = 0u; i < boxCount; i++)
     {
         VPT_FogBox box = fogBoxes[i];
@@ -561,139 +760,37 @@ void fogRgen()
         if (sigmaT <= 0.0f) continue;
 
         float t0, t1;
-        if (!RayBoxInterval(rayOrg, rayDir, box.mn.xyz, box.mx.xyz, t0, t1)) continue;
-
-        // 起点用 0 而不是 nearPlane：near 是投影产物，镜头到近裁剪面之间的雾是真实存在的；
-        // 这样逐像素读数才与手算 exp(-σt·L) 严格一致（用 near 会少算 0.3 m ≈ 1.5%）。
+        if (!RayBoxIntervalInv(rayOrg, invRayDir, box.mn.xyz, box.mx.xyz, t0, t1)) continue;
         float s0 = max(t0, 0.0f);
-        float s1 = min(t1, tEnd);
-        if (s1 <= s0) continue;               // 盒外 / 盒在表面之后：T 与 S 都不受影响
+        float s1 = min(t1, tFogEnd);
+        if (s1 <= s0) continue;
+        opticalDepth += sigmaT * (s1 - s0);
+        tMed0 = min(tMed0, s0);
+    }
+    float T = exp(-opticalDepth);
 
-        float L    = s1 - s0;
-        opticalDepth += sigmaT * L;
-
-        // ── 该盒的单次散射（S3 方向光 / S4 点光）：沿段 ray marching ──
-        if (lightCap == 0u || lightN == 0u) continue;
-
-        float3 albedo = max(box.albedo.rgb, float3(0.0f));   // albedo=0 ⇒ σs=0 ⇒ 自动退回纯吸收
-        float3 sigmaS = albedo * sigmaT;
-        float  g      = box.mx.w;
-        float3 boxMin = box.mn.xyz;
-        float3 boxMax = box.mx.xyz;
-
-        // 步长：Inspector 里的 fogStepSize（米）。步数上限 1024 —— 超过就自动放大步长，
-        // 避免 stepSize=0.01 + 长段时静默欠积分（画面变暗但不报错）。
-        float h0 = max(stepSize, L / (float)MAX_FOG_STEPS);
-
-        uint usedLights = 0u;
-        for (uint li = 0u; li < lightN && usedLights < lightCap; li++)
-        {
-            VPT_Light Lt = lights[li];
-            const bool isDir = (Lt.type == 1u);
-
-            // 方向光：toL / phase 沿段恒定，先算一次
-            float3 dirToL  = float3(0.0f, 0.0f, 0.0f);
-            float  dirPhase = 0.0f;
-            if (isDir)
-            {
-                // positionOrDir 是「点→光源」的单位向量（LightManager 写的是 -forward）。
-                // 显式归一化 + 零向量保护：退化数据会让 toL 变 NaN，把整片雾染成火点。
-                float3 ldir = Lt.positionOrDir;
-                float  l2   = dot(ldir, ldir);
-                if (l2 < 1e-8f) continue;
-                dirToL = ldir * rsqrt(l2);
-                // cosθ 用 dot(toL, D)：写反会让「迎着光看」变暗（§6 S3 常踩）
-                dirPhase = HGPhase(clamp(dot(dirToL, rayDir), -1.0f, 1.0f), g);
-            }
-            usedLights++;
-
-            // ★ 沿视线在段内 marching，每步 1 条阴影射线。
-            //   每步同时算三件与「体积感」直接相关的事：
-            //     · vis     —— 可见性 / 玻璃透射（float3，彩窗颜色就是这么来的）
-            //     · T_light —— 该步 → 光源那一段的雾衰减（逐歩，见 §4.5 修订）
-            //     · 点光的方向 / 1/d² / range 衰减 / 相函数（S4，逐歩，天然求积）
-            //
-            //   为什么 vis 必须体积化（原实现只在段中点采 1 次）：
-            //     ① 中间物体的影子由「中点处的遮挡」决定 → 影子随相机游移，像贴着相机的面片；
-            //     ② 玻璃颜色只取中点那一条射线 → 纹理像投影到一个面上贴住盒面，没有厚度。
-            //   为什么 T_light 也必须逐歩算：
-            //     段中点取值等于给整条光柱乘一个常数因子。盒子一深（45 m、σt=0.05），
-            //     中点可能离盒出口 20 m+ ⇒ 整根柱子被统一乘 e^(−1)≈0.37，梯度被抹平。
-            //
-            //   积分形式：S = ∫ σs·p(θ(t))·L(t)·vis(t)·T_light(t)·e^(−σt·(t−s0)) dt
-            //     方向光且 vis≡1、T_light≡1 时 Σ e^(−σt·t)·h ≡ (1−T)/σt，退化回 §4.3 闭式解。
-            float3 radianceSum = float3(0.0f);
-            float  tCur        = s0;
-            for (uint si = 0u; si < (uint)MAX_FOG_STEPS; si++)
-            {
-                if (tCur >= s1 - 1e-5f) break;
-
-                float  h  = min(h0, s1 - tCur);
-                float  tm = tCur + 0.5f * h;
-                float3 P  = rayOrg + rayDir * tm;
-
-                // 相机 → 该步的透射 × 步长（marching 的积分权重）
-                float  w  = exp(-sigmaT * (tm - s0)) * h;
-
-                float3 toL;
-                float  maxT;       // 阴影射线的最远距离
-                float3 Lcolor;     // 已含强度 / 1/d² / range 衰减
-                float  phase;
-                float  tExit;      // 该步 → 雾出口（或光源）的雾中距离
-
-                if (isDir)
-                {
-                    toL    = dirToL;
-                    phase  = dirPhase;
-                    Lcolor = Lt.color;
-                    // maxT 用 1e34 而不是盒出口：盒外的墙 / 彩窗必须能挡住光
-                    maxT   = 1e34f;
-                    tExit  = BoxExitDistance(P, toL, boxMin, boxMax);
-                }
-                else
-                {
-                    // ── 点光（S4）：方向 / 1/d² / range / 相函数都随位置变化，逐歩求值 ──
-                    float3 d     = Lt.positionOrDir - P;
-                    float  dist  = max(sqrt(dot(d, d)), 1e-2f);   // §4.6：距离 → 0 的 firefly 保护
-                    toL = d / dist;
-
-                    float atten = 1.0f;
-                    if (Lt.range < 1e33f)
-                    {
-                        float rr = dist / max(Lt.range, 1e-4f);
-                        atten = max(0.0f, 1.0f - rr * rr);  // 与 sampleLightContribution 同式
-                    }
-                    // range 外：该步不贡献（不能 continue —— 必须照常推进 tCur）
-                    Lcolor = (atten > 0.0f)
-                        ? Lt.color * (atten / (dist * dist))
-                        : float3(0.0f);
-
-                    phase = HGPhase(clamp(dot(toL, rayDir), -1.0f, 1.0f), g);
-                    maxT  = dist;                           // 只关心到光源为止的遮挡
-
-                    // 光在盒内时只算到光，不能算到盒出口
-                    tExit = min(BoxExitDistance(P, toL, boxMin, boxMax), dist);
-                }
-
-                float  Tlight = exp(-sigmaT * tExit);
-
-                // 该步完全没有贡献时（点光超出 range / 强度为 0）不必打射线。
-                // 用显式 if 而不是三元表达式：SPIR-V 可能把 select 的两边都求值。
-                float3 vis = float3(0.0f);
-                if (Lcolor.x > 0.0f || Lcolor.y > 0.0f || Lcolor.z > 0.0f)
-                    vis = traceShadowTransmission(P, toL, maxT, false, float3(0.0f));
-
-                radianceSum += vis * Tlight * phase * Lcolor * w;
-                tCur += h;
-            }
-
-            scatterS += sigmaS * radianceSum;
-        }
+    // 调试 5：雾深度（tFogEnd / farPlane，灰度）—— 用来确认玻璃/天空像素拿到的是哪个深度
+    if (cam.fogParams.y > 4.5f)
+    {
+        float d = saturate(tFogEnd / max(farPlane, 1e-3f));
+        fogImg[dstCoord] = float4(d, d, d, 1.0f);
+        return;
     }
 
-    // ── 4. 输出：rgb = 单次散射 S，a = 透射 T ──
-    float T = exp(-opticalDepth);
-    fogImg[dstCoord] = float4(scatterS, T);
+    // S：体积里存的是「相机 → 该片后边界」的累计量，按表面深度取一次。
+    // 半片偏移：texel i 存的是到 b_{i+1} 的累计，而硬件把 texel i 的中心当作
+    // (i+0.5)/N，所以 w = s(z) − 0.5/N 才对应「深度 z 处」的累计值。
+    // 深度在盒入口之前 → 直接 0：体积的线性重建会把入口那片的雾往前溢一点。
+    uint  gridZ = max((uint)cam.fogParams2.x, 1u);
+    float3 S = float3(0.0f);
+    float  zEnd = tFogEnd * cosT;
+    if (tFogEnd > tMed0 && zEnd > cam.fogParams2.y)   // 表面比 zNear 还近 → 体积里没有能量
+    {
+        float w = ViewZToSlice(zEnd) - 0.5f / float(gridZ);
+        S = fogVolumeTex.SampleLevel(float3(uv, clamp(w, 0.0f, 1.0f)), 0.0f).rgb;
+    }
+
+    fogImg[dstCoord] = float4(S, T);
 }
 
 // ══════════════════════════════════════════════════════════════

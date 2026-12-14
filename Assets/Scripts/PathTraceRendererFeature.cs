@@ -77,16 +77,42 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
              "雾盒本体在场景里的 PtFogBox 组件上（σt/albedo/g/范围），不在这里。")]
     public bool fogEnabled = true;
 
-    [Tooltip("雾调试图：0=正常合成 / 1=显示 T / 2=显示 S / 3=盒 mask / 4=仅可见性。\n" +
+    [Tooltip("雾调试图：0=正常合成 / 1=显示 T / 2=显示 S / 3=盒 mask / 4=仅可见性 / 5=雾深度（tFogEnd/farPlane，灰度）。\n" +
              "非 0 时后置段的雾合成 pass 会把调试值直接铺到画面上。")]
-    [Range(0, 4)] public int fogDebugMode = 0;
+    [Range(0, 5)] public int fogDebugMode = 0;
 
-    [Tooltip("最多对多少盏灯计算散射（每灯 1 条可见性射线）。0 = 不算任何灯（只剩纯吸收）。")]
+    [Tooltip("最多对多少盏灯计算散射（每盏灯在每个步进点 1 条可见性射线）。0 = 不算任何灯（只剩纯吸收）。")]
     [Range(0, 8)] public int fogMaxLights = 4;
 
-    [Tooltip("散射的步进距离（米）。可见性 / 玻璃颜色沿视线按这个步长采样，每步打 1 条阴影射线。\n" +
-             "0.2~0.5 = 常规；0.05~0.1 = 影子/彩窗纹理更细腻但代价线性上升（步数 ≈ 段长/步长）。")]
-    [Min(0.005f)] public float fogStepSize = 0.25f;
+    [Tooltip("3D 纹理深度分辨率（froxel 的 z 切片数）。64 = 默认；128 更细但显存/步进射线上升。")]
+    [Range(8, 256)] public int fogVolumeSlices = 64;
+
+    [Tooltip("froxel 的屏幕空间 tile 大小（像素）——决定 3D 纹理的 XY 分辨率。\n" +
+             "8 = 默认；4 = XY 各 2 倍分辨率（体积光边缘更清晰，步进列数/显存约 ×4）；\n" +
+             "2 = XY 各 4 倍（×16，较吃性能）。越小越清晰，代价近似按 (8/tile)² 上升。")]
+    [Range(2, 16)] public int fogVolumeTilePx = 8;
+
+    [Tooltip("froxel 最远距离（米）。超出该距离的雾不渲染（T=1、S=0）。\n" +
+             "必须 ≥ 最远雾盒远角到相机的距离，否则盒的远端会被裁掉。")]
+    [Min(1f)] public float fogVolumeFar = 80f;
+
+    [Tooltip("片内最小步长（米）。每个 z 切片按自己的有效 span 分成 ceil(span / 该值) 步，\n" +
+             "再被 fogMaxStepsPerSlice 夹住。调小更准（阴影/光柱边缘更细），射线数线性上升。")]
+    [Range(0.05f, 4f)] public float fogMinStep = 0.5f;
+
+    [Tooltip("单个切片的最大步进次数。远处切片厚、span 大时会被它夹住，相当于片内采样的\n" +
+             "最粗档；调大更准更慢。")]
+    [Range(1, 32)] public int fogMaxStepsPerSlice = 8;
+
+    [Tooltip("列的积分终点取法：\n" +
+             "0 = tile 内最远命中（远像素拿得到足量雾；表面所在片会多走 ≤1 片）\n" +
+             "1 = tile 内最近命中（整列掐在最近表面，去掉表面之后的那一片；同 tile 的远景像素会欠雾）")]
+    [Range(0, 1)] public int fogDepthMode = 1;
+
+    [Tooltip("调试：忽略几何深度，所有列都积到 fogVolumeFar。\n" +
+             "用来分离两种原因——打开后泄漏消失 → 是「列级 tile 截断/跨列混入」；\n" +
+             "打开后仍在 → 是「玻璃深度语义（雾只积到玻璃）」或窗前散射。")]
+    public bool fogFullRange = false;
 
     private bool _envMapPushed = false;
     /// <summary>本 Play 会话是否已打印过 PT 配置（只打印一次，避免刷屏）。</summary>
@@ -544,6 +570,13 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // ══════════════════════════════════════════════════════════════
         //  阶段 1：Vulkan Ray Tracing Pipeline 路径追踪 → _outputRT + G-buffer + albedo
         // ══════════════════════════════════════════════════════════════
+        // 旧资产反序列化时新字段可能是 0：给出与 Inspector 默认值一致的兜底。
+        int   fogSlices = _feature.fogVolumeSlices >= 8 ? Mathf.Clamp(_feature.fogVolumeSlices, 8, 256) : 64;
+        int   fogTile   = _feature.fogVolumeTilePx  >= 2 ? Mathf.Clamp(_feature.fogVolumeTilePx, 2, 16) : 8;
+        float fogMinStep = _feature.fogMinStep > 1e-3f ? Mathf.Clamp(_feature.fogMinStep, 0.05f, 4f) : 0.5f;
+        int   fogMaxSteps = _feature.fogMaxStepsPerSlice >= 1 ? Mathf.Clamp(_feature.fogMaxStepsPerSlice, 1, 32) : 8;
+        float fogFar    = _feature.fogVolumeFar     >= 1f ? _feature.fogVolumeFar : 80f;
+
         var camData = new NativeBridge.VPT_CameraData
         {
             viewInv = MatrixToFloat16(camToWorld),
@@ -578,16 +611,17 @@ public class PathTraceRenderPass : ScriptableRenderPass
                 FogBoxManager.Instance != null ? FogBoxManager.Instance.UploadedCount : 0,
                 Mathf.Max(0, _feature.fogMaxLights)
             },
-            // marching 参数：x=步长(米)。y/z 留给「步长调度」类优化，当前必须是中性值
-            // （y=1.0 表示等步长，z=0 表示不按光深截断）—— A+C 两项优化实测观感不佳已回退，
-            // 详见 doc §14.6。保留 y/z 的传参路径，是为了将来换方案时不用再改 UBO 布局。
+            // froxel 参数：x=gridZ（3D 深度分辨率）, y=zNear, z=zFar（froxel 最远距离）, w=k
+            // gridX/gridY/volumeReady 由 native 覆写（它与 3D 图实际尺寸是同一份真相）。
             fogParams2 = new float[]
             {
-                Mathf.Max(0.005f, _feature.fogStepSize),
-                1f,   // 增长比：1 = 等步长
-                0f,   // τ 截断：0 = 不截断
-                0f
-            }
+                fogSlices,
+                0.5f,                                            // zNear：不用相机 near，前几片太薄没意义
+                fogFar,                                          // fogVolumeFar
+                3.0f                                              // 近密远疏的分布指数
+            },
+            fogParams3 = new float[] { 0f, 0f, 0f, fogTile },      // x/y/ready native 覆写；w=tilePx
+            fogParams4 = new float[] { fogMinStep, fogMaxSteps, _feature.fogDepthMode, _feature.fogFullRange ? 1f : 0f }   // z=depthMode, w=fullRange
         };
 
         // Plan B: 两阶段 dispatch（消除 vkQueueWaitIdle）
@@ -945,6 +979,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
             Debug.Log($"[PathTrace] 体积雾合成层：fogRT={(_fogRT != null ? _fogRT.width + "x" + _fogRT.height : "null")}, " +
                       $"enabled={_feature.fogEnabled}, debugMode={_feature.fogDebugMode}, " +
                       $"maxLights={_feature.fogMaxLights}, 雾盒={FogBoxManager.Instance?.UploadedCount ?? 0}, " +
+                      $"froxelSlices={_feature.fogVolumeSlices}, froxelFar={_feature.fogVolumeFar}m, " +
+                      $"froxelTile={_feature.fogVolumeTilePx}px, fogMinStep={_feature.fogMinStep}m, fogMaxSteps={_feature.fogMaxStepsPerSlice}, " +
                       $"后置段={PostGraphConfig.Enabled}");
         }
 
