@@ -23,6 +23,9 @@
 
 static PFN_vkGetInstanceProcAddr s_RealGIPA     = nullptr;
 static PFN_vkCreateDevice         s_RealCreateDevice = nullptr;
+static bool s_TextureIndexingEnabled = false;
+bool VPT_TextureIndexingEnabled() { return s_TextureIndexingEnabled; }
+
 static bool                       s_InterceptActive = false;
 
 // ═══════════════════════════════════════════════════════════
@@ -187,6 +190,25 @@ static VkResult VKAPI_CALL InterceptedCreateDevice(
         rtPipelineFeatures.pNext = chainHead;
         chainHead = &rtPipelineFeatures;
     }
+    VkPhysicalDeviceDescriptorIndexingFeatures indexing{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+    VkPhysicalDeviceFeatures2 indexingProbe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    indexingProbe.pNext = &indexing;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &indexingProbe);
+    bool indexingSupported = indexing.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
+    indexing = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+    indexing.shaderSampledImageArrayNonUniformIndexing = indexingSupported ? VK_TRUE : VK_FALSE;
+    VkBool32* existingIndexing = nullptr;
+    for (auto node = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext); node; node = node->pNext)
+    {
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+            existingIndexing = &reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(const_cast<VkBaseInStructure*>(node))->shaderSampledImageArrayNonUniformIndexing;
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES)
+            existingIndexing = &reinterpret_cast<VkPhysicalDeviceDescriptorIndexingFeatures*>(const_cast<VkBaseInStructure*>(node))->shaderSampledImageArrayNonUniformIndexing;
+    }
+    VkBool32 previousIndexing = existingIndexing ? *existingIndexing : VK_FALSE;
+    if (existingIndexing && indexingSupported) *existingIndexing = VK_TRUE;
+    else if (!existingIndexing && indexingSupported) { indexing.pNext = chainHead; chainHead = &indexing; }
+    s_TextureIndexingEnabled = indexingSupported;
     createInfo.pNext = chainHead;
 
     fprintf(stderr, "[VPT] InterceptedCreateDevice: %u extensions (orig %u), features injected "
@@ -198,7 +220,10 @@ static VkResult VKAPI_CALL InterceptedCreateDevice(
     fprintf(stderr, "[VPT] Device extensions enabled (%u):\n", (uint32_t)extensions.size());
     for (const char* ext : extensions)
         fprintf(stderr, "[VPT]   %s\n", ext);
-    return s_RealCreateDevice(physicalDevice, &createInfo, pAllocator, pDevice);
+    VkResult result = s_RealCreateDevice(physicalDevice, &createInfo, pAllocator, pDevice);
+    if (existingIndexing) *existingIndexing = previousIndexing;
+    if (result != VK_SUCCESS) s_TextureIndexingEnabled = false;
+    return result;
 }
 
 // ═══════════════════════════════════════════════════════════

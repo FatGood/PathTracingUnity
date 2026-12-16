@@ -73,7 +73,7 @@ extern "C" {
     /// fogPtr/fogWidth/fogHeight **追加在参数表末尾**：旧 DLL + 新 C# 时这些参数被忽略
     /// （退化成无雾），不会让前面的指针参数整体错位。
     /// fogPtr: 体积雾图（rgba16f，rgb=S/a=T），fogWidth×fogHeight = 输出分辨率
-    UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_PrepareDispatch(
+    UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_PrepareDispatchTextures2D(
         void* outputPtr, void* gbuf0Ptr, void* gbuf1Ptr,
         void* diffuseAlbedoPtr, void* specularAlbedoPtr, void* specGuidePtr,
         void* baseColorPtr, void* metallicRoughPtr, void* normalPtr, void* emissivePtr,
@@ -82,7 +82,7 @@ extern "C" {
         int32_t lightCount, int32_t samplesPerPixel,
         void* fogPtr, int32_t fogWidth, int32_t fogHeight);
 
-    /// 每帧上传雾盒数组（须在 VPT_PrepareDispatch 之前调用）
+    /// 每帧上传雾盒数组（须在 VPT_PrepareDispatchTextures2D 之前调用）
     /// boxes: VPT_FogBox 数组（48B/元素）；count: 盒数（> VPT_MAX_FOG_BOXES 时截断）
     UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_UpdateFogBoxes(
         const VPT_FogBox* boxes, int32_t count);

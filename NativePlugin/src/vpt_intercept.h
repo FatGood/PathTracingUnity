@@ -14,3 +14,5 @@
 /// 注册 Vulkan 拦截回调。必须在 kUnityGfxDeviceEventInitialize 之前调用。
 /// 返回 true 表示成功注册，false 表示为时已晚（需设 isPreloaded=1）。
 bool VPT_RegisterIntercept(class IUnityGraphicsVulkan* vulkan);
+
+bool VPT_TextureIndexingEnabled();

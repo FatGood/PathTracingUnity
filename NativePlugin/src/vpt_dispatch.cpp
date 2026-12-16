@@ -1,3 +1,4 @@
+#include "vpt_intercept.h"
 // VulkanPathTracePlugin — PathTrace dispatch
 //
 // 两阶段 dispatch（Plan B）：Phase 1 在 C# 侧准备描述符/UBO，
@@ -74,7 +75,7 @@ static constexpr int kOutputViewCount = 7;
 static ImageViewCache s_OutputViews[kOutputViewCount];
 
 // Cached ImageViews for 4 texture arrays (Phase 4)
-static ImageViewCache s_TexViews[4]; // [0]=baseColor, [1]=metallicRough, [2]=normal, [3]=emissive
+static ImageViewCache s_TexViews[1024]; // [0]=baseColor, [1]=metallicRough, [2]=normal, [3]=emissive
 static VkSampler s_TexSampler = VK_NULL_HANDLE;
 
 // ═══════════════════════════════════════════════════════════
@@ -318,7 +319,7 @@ static void FogVolumeBarrier(VkCommandBuffer cmd, VkAccessFlags src, VkAccessFla
 // 这本身不是错误（PT 每帧整图覆写，旧内容丢弃无害），但值得知道发生频率，
 // 所以每 ~120 帧汇总打印一次，而不是每帧刷 5 行把 Editor.log 撑大。
 static uint32_t s_ViewRecreateCount[kOutputViewCount] = { 0, 0, 0, 0, 0, 0, 0 };
-static uint32_t s_TexViewRecreateCount[4] = { 0, 0, 0, 0 };
+static uint32_t s_TexViewRecreateCount[1024] = { 0, 0, 0, 0 };
 static uint32_t s_ViewStatsFrame = 0;
 static uint32_t s_ViewHotWindows = 0;   // 连续「每帧换图」的 120 帧窗口数（诊断用）
 
@@ -405,6 +406,18 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         }
     }
 
+    VkPhysicalDeviceProperties textureProps{};
+    vkGetPhysicalDeviceProperties(VPT_GetInstance().physicalDevice, &textureProps);
+    if (!VPT_TextureIndexingEnabled() || textureProps.limits.maxPerStageDescriptorSamplers < 1026 ||
+        textureProps.limits.maxDescriptorSetSamplers < 1026 ||
+        textureProps.limits.maxPerStageDescriptorSampledImages < 1026 ||
+        textureProps.limits.maxDescriptorSetSampledImages < 1026 ||
+        textureProps.limits.maxPerStageResources < 1043)
+    {
+        s_PathInitFailed = true;
+        snprintf(s_PathInitError, sizeof(s_PathInitError), "Native-size texture tables require non-uniform indexing and 1026 sampled descriptors; restart Unity after updating plugin");
+        return;
+    }
     // 1. Descriptor set layout: 23 bindings (21 original + fog 3D volume storage + sampler)
     //    stageFlags = 全部 RT 阶段并集
     VkDescriptorSetLayoutBinding bindings[23] = {};
@@ -418,10 +431,10 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     bindings[7].binding = 7; bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[7].descriptorCount = 1; bindings[7].stageFlags = kRtDescriptorStages;
     bindings[8].binding = 8; bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[8].descriptorCount = 1; bindings[8].stageFlags = kRtDescriptorStages;
     bindings[9].binding = 9; bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bindings[9].descriptorCount = 1; bindings[9].stageFlags = kRtDescriptorStages;
-    bindings[10].binding = 10; bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[10].descriptorCount = 1; bindings[10].stageFlags = kRtDescriptorStages;
-    bindings[11].binding = 11; bindings[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[11].descriptorCount = 1; bindings[11].stageFlags = kRtDescriptorStages;
-    bindings[12].binding = 12; bindings[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[12].descriptorCount = 1; bindings[12].stageFlags = kRtDescriptorStages;
-    bindings[13].binding = 13; bindings[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[13].descriptorCount = 1; bindings[13].stageFlags = kRtDescriptorStages;
+    bindings[10].binding = 10; bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[10].descriptorCount = 256; bindings[10].stageFlags = kRtDescriptorStages;
+    bindings[11].binding = 11; bindings[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[11].descriptorCount = 256; bindings[11].stageFlags = kRtDescriptorStages;
+    bindings[12].binding = 12; bindings[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[12].descriptorCount = 256; bindings[12].stageFlags = kRtDescriptorStages;
+    bindings[13].binding = 13; bindings[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bindings[13].descriptorCount = 256; bindings[13].stageFlags = kRtDescriptorStages;
     // DLSS RR albedo G-buffers（pt.slang binding 14/15，rgba16f）
     bindings[14].binding = 14; bindings[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[14].descriptorCount = 1; bindings[14].stageFlags = kRtDescriptorStages;
     bindings[15].binding = 15; bindings[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; bindings[15].descriptorCount = 1; bindings[15].stageFlags = kRtDescriptorStages;
@@ -550,7 +563,7 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[1].descriptorCount = 8 * kDescRingSize;  // 6 图 + fog 图 + 3D 体积
     poolSizes[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             poolSizes[2].descriptorCount = 1 * kDescRingSize;
     poolSizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 7 * kDescRingSize;  // 5 SSBOs + EnvAccel + 雾盒
-    poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = 6 * kDescRingSize;  // 4 tex arrays + 1 HDR env + 3D 体积
+    poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = 1026 * kDescRingSize;  // 4 tex arrays + 1 HDR env + 3D 体积
 
     VkDescriptorPoolCreateInfo dpCI{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpCI.maxSets       = kDescRingSize;
@@ -635,10 +648,10 @@ struct QueryThrottle
 };
 
 static QueryThrottle s_OutThrottle[kOutputViewCount];
-static QueryThrottle s_TexThrottle[4];
+static QueryThrottle s_TexThrottle[1024];
 // 诊断计数（每 120 帧汇总后清零）
 static uint32_t s_PtrChangeCount[kOutputViewCount] = { 0, 0, 0, 0, 0, 0, 0 };
-static uint32_t s_TexPtrChangeCount[4] = { 0, 0, 0, 0 };
+static uint32_t s_TexPtrChangeCount[1024] = { 0, 0, 0, 0 };
 
 // 是否可以跳过本次 AccessTexture？
 static bool QuerySkip(QueryThrottle& t, void* nativeTex)
@@ -780,8 +793,8 @@ static bool EnsureImageView(IUnityGraphicsVulkan* vulkan, VkDevice device,
     return true;
 }
 
-// ── Ensure Texture2DArray VkImageView (Phase 4) ─────────────
-// Creates a 2D_ARRAY view over Unity's Texture2DArray VkImage.
+// ── Ensure independent texture VkImageView ─────────────
+// Creates a 2D view over an independent Unity texture.
 // Cached in s_TexViews[slot]; recreated only when the underlying
 // VkImage changes between frames.
 static bool EnsureTextureArrayView(
@@ -820,13 +833,13 @@ static bool EnsureTextureArrayView(
 
         VkImageViewCreateInfo ivCI{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         ivCI.image    = vkImg.image;
-        ivCI.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        ivCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivCI.format   = vkImg.format;
         ivCI.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
         ivCI.subresourceRange.baseMipLevel   = 0;
         ivCI.subresourceRange.levelCount     = 1;
         ivCI.subresourceRange.baseArrayLayer = 0;
-        ivCI.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+        ivCI.subresourceRange.layerCount     = 1;
 
         VkResult res = vkCreateImageView(device, &ivCI, nullptr, &s_TexViews[slot].view);
         if (res != VK_SUCCESS)
@@ -882,7 +895,7 @@ bool VPTDispatch::IsPauseRequested() { return s_PauseRequested.load(); }
 void VPTDispatch::InvalidateTextureViews()
 {
     VkDevice device = VPT_GetInstance().device;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 1024; i++)
     {
         if (s_TexViews[i].view && device != VK_NULL_HANDLE)
             vkDestroyImageView(device, s_TexViews[i].view, nullptr);
@@ -963,15 +976,18 @@ void VPTDispatch::PrepareDispatch(
         VPTTrace::Line("fog volume not ready (grid %ux%ux%d, tile %d) — resolve will write identity",
                        fogGridX, fogGridY, reqGridZ, reqTile);
 
-    // ── Access 4 Unity Texture2DArrays as VkImages (read) ──
-    VPTTrace::Stage("prepare:AccessTextureArray(baseColor)");
-    if (baseColorPtr)    EnsureTextureArrayView(vulkan, device, baseColorPtr,    0);
-    VPTTrace::Stage("prepare:AccessTextureArray(metallicRough)");
-    if (metallicRoughPtr) EnsureTextureArrayView(vulkan, device, metallicRoughPtr, 1);
-    VPTTrace::Stage("prepare:AccessTextureArray(normal)");
-    if (normalPtr)       EnsureTextureArrayView(vulkan, device, normalPtr,       2);
-    VPTTrace::Stage("prepare:AccessTextureArray(emissive)");
-    if (emissivePtr)     EnsureTextureArrayView(vulkan, device, emissivePtr,     3);
+    void* tables[4] = { baseColorPtr, metallicRoughPtr, normalPtr, emissivePtr };
+    int textureCounts[4] = {};
+    for (int group = 0; group < 4; ++group)
+    {
+        if (!tables[group]) return;
+        auto handles = static_cast<void**>(tables[group]);
+        size_t count = reinterpret_cast<size_t>(handles[0]);
+        if (count == 0 || count > 256) return;
+        textureCounts[group] = static_cast<int>(count);
+        for (size_t i = 0; i < count; ++i)
+            if (!EnsureTextureArrayView(vulkan, device, handles[i + 1], group * 256 + static_cast<int>(i))) return;
+    }
 
     VPTTrace::Stage("prepare:ubo+descriptors");
 
@@ -1117,13 +1133,15 @@ void VPTDispatch::PrepareDispatch(
     // InstanceInfo 绑定当前 TLAS 环形槽位切片（动态场景每帧变化）
     ssboInfos[2].offset = VPTScene::GetInstanceInfoOffset();
 
-    VkDescriptorImageInfo texInfos[4] = {};
-    for (int i = 0; i < 4; i++)
-    {
-        texInfos[i].sampler     = s_TexSampler;
-        texInfos[i].imageView   = s_TexViews[i].view;
-        texInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
+    VkDescriptorImageInfo texInfos[1024] = {};
+    for (int group = 0; group < 4; ++group)
+        for (int i = 0; i < 256; ++i)
+        {
+            auto& info = texInfos[group * 256 + i];
+            info.sampler = s_TexSampler;
+            info.imageView = s_TexViews[group * 256 + (i < textureCounts[group] ? i : 0)].view;
+            info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
 
     // ── HDR env descriptor info (binding 16/17) ──
     // VPTEnv 在真实贴图未就绪时返回 1×1 黑色占位图 + 全零 alias 表，
@@ -1206,9 +1224,9 @@ void VPTDispatch::PrepareDispatch(
         writes[10 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[10 + i].dstSet = s_PathDescSet;
         writes[10 + i].dstBinding = 10 + i;
-        writes[10 + i].descriptorCount = 1;
+        writes[10 + i].descriptorCount = 256;
         writes[10 + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[10 + i].pImageInfo = &texInfos[i];
+        writes[10 + i].pImageInfo = &texInfos[i * 256];
     }
 
     // bindings 14-15: DLSS RR albedo G-buffers (storage images)
@@ -1722,7 +1740,7 @@ void VPTDispatch::DestroyPathTracePipeline(VkDevice device)
         s_OutputViews[i].image  = VK_NULL_HANDLE;
         s_OutputViews[i].layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 1024; i++)
     {
         if (s_TexViews[i].view) { vkDestroyImageView(device, s_TexViews[i].view, nullptr); s_TexViews[i].view = VK_NULL_HANDLE; }
         s_TexViews[i].image = VK_NULL_HANDLE;

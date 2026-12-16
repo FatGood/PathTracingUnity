@@ -631,10 +631,10 @@ public class PathTraceRenderPass : ScriptableRenderPass
         VptTrace.Stage("Execute:PrepareDispatch");
         IntPtr callbackPtr = NativeBridge.PrepareDispatch(_outputRT, _gbuffer0, _gbuffer1,
             _diffuseAlbedoRT, _specularAlbedoRT, _specGuideRT, _fogRT,
-            texArr != null ? texArr.BaseColorArray : null,
-            texArr != null ? texArr.MetallicSmoothArray : null,
-            texArr != null ? texArr.NormalArray : null,
-            texArr != null ? texArr.EmissiveArray : null,
+            texArr != null ? texArr.BaseColorArray : System.IntPtr.Zero,
+            texArr != null ? texArr.MetallicSmoothArray : System.IntPtr.Zero,
+            texArr != null ? texArr.NormalArray : System.IntPtr.Zero,
+            texArr != null ? texArr.EmissiveArray : System.IntPtr.Zero,
             w, h, _fogRT.width, _fogRT.height, ref camData,
             lightCount, Mathf.Max(1, _feature.samplesPerPixel));
         cmd.IssuePluginEvent(callbackPtr, NativeBridge.EventPathTrace);

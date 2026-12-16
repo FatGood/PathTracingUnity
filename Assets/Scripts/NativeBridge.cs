@@ -127,7 +127,7 @@ public static class NativeBridge
     /// fogWidth/fogHeight：雾图尺寸（= 输出分辨率），雾 pass 的 dispatch extent 用它。
     /// </summary>
     [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
-    public static extern void VPT_PrepareDispatch(
+    public static extern void VPT_PrepareDispatchTextures2D(
         IntPtr outputPtr, IntPtr gbuf0Ptr, IntPtr gbuf1Ptr,
         IntPtr diffuseAlbedoPtr, IntPtr specularAlbedoPtr, IntPtr specGuidePtr,
         IntPtr baseColorPtr, IntPtr metallicRoughPtr, IntPtr normalPtr, IntPtr emissivePtr,
@@ -137,7 +137,7 @@ public static class NativeBridge
         IntPtr fogPtr, int fogWidth, int fogHeight);
 
     /// <summary>
-    /// 每帧上传雾盒数组（必须在 VPT_PrepareDispatch 之前调用）。
+    /// 每帧上传雾盒数组（必须在 VPT_PrepareDispatchTextures2D 之前调用）。
     /// native 侧 memcpy 到常驻 host-visible SSBO（binding 20），并在下一个 dispatch 的
     /// barrier 里做 HOST_WRITE → SHADER_READ。盒数据最多滞后 1~3 帧（与 UBO 同一套假设）。
     /// </summary>
@@ -239,8 +239,8 @@ public static class NativeBridge
         UnityEngine.RenderTexture outputRT, UnityEngine.RenderTexture gbuf0RT, UnityEngine.RenderTexture gbuf1RT,
         UnityEngine.RenderTexture diffuseAlbedoRT, UnityEngine.RenderTexture specularAlbedoRT,
         UnityEngine.RenderTexture specGuideRT, UnityEngine.RenderTexture fogRT,
-        UnityEngine.Texture2DArray baseColorArr, UnityEngine.Texture2DArray metallicRoughArr,
-        UnityEngine.Texture2DArray normalArr, UnityEngine.Texture2DArray emissiveArr,
+        IntPtr baseColorArr, IntPtr metallicRoughArr,
+        IntPtr normalArr, IntPtr emissiveArr,
         int width, int height, int fogWidth, int fogHeight, ref VPT_CameraData cameraData,
         int lightCount, int samplesPerPixel)
     {
@@ -253,17 +253,17 @@ public static class NativeBridge
         IntPtr specGuidePtr      = CachedPtr(5, specGuideRT);
         IntPtr fogPtr            = CachedPtr(18, fogRT);
 
-        IntPtr baseColorPtr     = CachedPtr(6, baseColorArr);
-        IntPtr metallicRoughPtr = CachedPtr(7, metallicRoughArr);
-        IntPtr normalPtr        = CachedPtr(8, normalArr);
-        IntPtr emissivePtr      = CachedPtr(9, emissiveArr);
+        IntPtr baseColorPtr     = baseColorArr;
+        IntPtr metallicRoughPtr = metallicRoughArr;
+        IntPtr normalPtr        = normalArr;
+        IntPtr emissivePtr      = emissiveArr;
 
         int camSize = Marshal.SizeOf<VPT_CameraData>();
         IntPtr camPtr = Marshal.AllocHGlobal(camSize);
         try
         {
             Marshal.StructureToPtr(cameraData, camPtr, false);
-            VPT_PrepareDispatch(outputPtr, gbuf0Ptr, gbuf1Ptr,
+            VPT_PrepareDispatchTextures2D(outputPtr, gbuf0Ptr, gbuf1Ptr,
                 diffuseAlbedoPtr, specularAlbedoPtr, specGuidePtr,
                 baseColorPtr, metallicRoughPtr, normalPtr, emissivePtr,
                 width, height, camPtr, lightCount, samplesPerPixel,

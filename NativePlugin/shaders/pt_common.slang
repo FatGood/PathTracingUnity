@@ -219,10 +219,10 @@ struct VPT_FogBox
 [[vk::binding(20, 0)]] StructuredBuffer<VPT_FogBox> fogBoxes;
 
 // ── Texture Arrays（binding 10..13，combined image sampler）──
-[[vk::binding(10, 0)]] Sampler2DArray<float4> baseColorTex;
-[[vk::binding(11, 0)]] Sampler2DArray<float4> metallicRoughTex;
-[[vk::binding(12, 0)]] Sampler2DArray<float4> normalTex;
-[[vk::binding(13, 0)]] Sampler2DArray<float4> emissiveTex;
+[[vk::binding(10, 0)]] Sampler2D<float4> baseColorTex[256];
+[[vk::binding(11, 0)]] Sampler2D<float4> metallicRoughTex[256];
+[[vk::binding(12, 0)]] Sampler2D<float4> normalTex[256];
+[[vk::binding(13, 0)]] Sampler2D<float4> emissiveTex[256];
 
 // ── HDR 环境贴图（binding 16/17）──────────────────────────────
 [[vk::binding(16, 0)]] Sampler2D<float4> envHdrTex;
@@ -659,7 +659,7 @@ float4 sampleBaseColor(VPT_Material mat, float2 uvT)
 {
     float4 c = mat.albedo;
     if ((mat.flags & MAT_HAS_BASE) != 0u && mat.baseTexID != TEX_NONE)
-        c *= baseColorTex.SampleLevel(float3(uvT, float(mat.baseTexID)), 0.0f);
+        c *= baseColorTex[NonUniformResourceIndex(mat.baseTexID)].SampleLevel(uvT, 0.0f);
     return c;
 }
 

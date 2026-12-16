@@ -178,13 +178,13 @@ void rgenMain()
 
             if ((mat.flags & MAT_HAS_MR) != 0u && mat.metalRoughTexID != TEX_NONE)
             {
-                float4 mr    = metallicRoughTex.SampleLevel(float3(finalUV, float(mat.metalRoughTexID)), 0.0f);
+                float4 mr    = metallicRoughTex[NonUniformResourceIndex(mat.metalRoughTexID)].SampleLevel(finalUV, 0.0f);
                 mat.metallic = mr.r;
                 mat.roughness = 1.0f - mr.a; // Unity smoothness → roughness
             }
 
             if ((mat.flags & MAT_HAS_EMISS) != 0u && mat.emissiveTexID != TEX_NONE)
-                emission *= emissiveTex.SampleLevel(float3(finalUV, float(mat.emissiveTexID)), 0.0f).rgb;
+                emission *= emissiveTex[NonUniformResourceIndex(mat.emissiveTexID)].SampleLevel(finalUV, 0.0f).rgb;
 
             // Tangent to world space
             float3 T              = hit.tangent.xyz;
@@ -193,7 +193,7 @@ void rgenMain()
             // Normal map perturbation
             if ((mat.flags & MAT_HAS_NORMAL) != 0u && mat.normalTexID != TEX_NONE)
             {
-                float3 tangentNormal = normalTex.SampleLevel(float3(finalUV, float(mat.normalTexID)), 0.0f).rgb * 2.0f - 1.0f;
+                float3 tangentNormal = normalTex[NonUniformResourceIndex(mat.normalTexID)].SampleLevel(finalUV, 0.0f).rgb * 2.0f - 1.0f;
                 float3 B             = cross(N, T) * bitangentSign;
                 N = normalize(tangentNormal.x * T + tangentNormal.y * B + tangentNormal.z * N);
             }

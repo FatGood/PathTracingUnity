@@ -611,7 +611,7 @@ public class ModelManager : MonoBehaviour
         HasScene        = _instances.Count > 0;
 
         // 3. 构建纹理数组（所有材质纹理注册完毕后打包）
-        TextureArrays.Build(1024);
+        TextureArrays.Build();
 
         // 4. 统计
         if (logBuildStats)

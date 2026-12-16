@@ -2,7 +2,7 @@
 //
 // 阶段1: 初始化/销毁 + 扩展查询
 // 阶段2: VPT_UpdateScene → vpt_scene 场景数据上传 + BLAS/TLAS
-// 阶段3: 路径追踪只走 Plan B（VPT_PrepareDispatch + VPT_RenderCallback）
+// 阶段3: 路径追踪只走 Plan B（VPT_PrepareDispatchTextures2D + VPT_RenderCallback）
 
 #include "vpt_api.h"
 #include "vpt_internal.h"
@@ -308,7 +308,7 @@ VPT_SetEnvironmentMap(const float* pixels, int32_t width, int32_t height)
 // ── Plan B: Two-phase dispatch exports ─────────────────────
 
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
-VPT_PrepareDispatch(
+VPT_PrepareDispatchTextures2D(
     void* outputPtr, void* gbuf0Ptr, void* gbuf1Ptr,
     void* diffuseAlbedoPtr, void* specularAlbedoPtr, void* specGuidePtr,
     void* baseColorPtr, void* metallicRoughPtr, void* normalPtr, void* emissivePtr,
@@ -318,20 +318,20 @@ VPT_PrepareDispatch(
     void* fogPtr, int32_t fogWidth, int32_t fogHeight)
 {
     VPTTrace::Beat();
-    VPTTrace::Stage("VPT_PrepareDispatch");
+    VPTTrace::Stage("VPT_PrepareDispatchTextures2D");
     if (!VPT_IsInitialized() || !cameraData || !outputPtr || !gbuf0Ptr || !gbuf1Ptr
         || !diffuseAlbedoPtr || !specularAlbedoPtr || !specGuidePtr || !fogPtr)
     {
-        VPTTrace::Line("VPT_PrepareDispatch: ignored (init=%d ptrs=%p/%p/%p/%p)",
+        VPTTrace::Line("VPT_PrepareDispatchTextures2D: ignored (init=%d ptrs=%p/%p/%p/%p)",
                        (int)VPT_IsInitialized(), outputPtr, gbuf0Ptr, gbuf1Ptr, fogPtr);
         return;
     }
     if (!VPTDispatch::IsPathTraceReady())
     {
         // 失败已判定（确定性失败），不再重试；直接返回，避免每帧重新编译刷屏
-        fprintf(stderr, "[VPT] VPT_PrepareDispatch: RT pipeline not ready (%s)\n",
+        fprintf(stderr, "[VPT] VPT_PrepareDispatchTextures2D: RT pipeline not ready (%s)\n",
                 VPTDispatch::PathTraceError());
-        VPTTrace::Line("VPT_PrepareDispatch: RT pipeline NOT ready (%s)", VPTDispatch::PathTraceError());
+        VPTTrace::Line("VPT_PrepareDispatchTextures2D: RT pipeline NOT ready (%s)", VPTDispatch::PathTraceError());
         return;
     }
     VPTDispatch::PrepareDispatch(outputPtr, gbuf0Ptr, gbuf1Ptr,
@@ -342,7 +342,7 @@ VPT_PrepareDispatch(
         fogPtr, fogWidth, fogHeight);
 }
 
-// ── 雾盒数组每帧上传（须先于 VPT_PrepareDispatch）──
+// ── 雾盒数组每帧上传（须先于 VPT_PrepareDispatchTextures2D）──
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
 VPT_UpdateFogBoxes(const VPT_FogBox* boxes, int32_t count)
 {
