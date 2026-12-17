@@ -84,6 +84,9 @@ void rgenMain()
         uint   seed         = xxhash32(uint3(pixel, frameCount * spp + s));
         float3 radiance     = float3(0.0f);
         float3 throughput   = float3(1.0f);
+        float  prevBsdfPdf = 0.0f;
+        float  prevEnvProb = 0.0f;
+        bool   prevWasBsdf = false;
 
         // ── Volume 介质状态（每个 sample 独立）──
         // 单介质假设：只支持一层玻璃（教堂窗）；嵌套玻璃/玻璃内水不支持。
@@ -146,7 +149,13 @@ void rgenMain()
                 float3 envColor = hasEnv
                     ? envHdrTex.SampleLevel(sphericalUV(rayDir), 0.0f).rgb * cam.envIntensity
                     : ambient;
-                radiance += throughput * envColor;
+                float missWeight = 1.0f;
+                if (prevWasBsdf && hasEnv && prevEnvProb > 0.0f)
+                {
+                    float envPdf = environmentPdf(envHdrTex, rayDir);
+                    missWeight = powerHeuristic(prevBsdfPdf, prevEnvProb * envPdf);
+                }
+                radiance += throughput * envColor * missWeight;
                 break;
             }
 
@@ -243,7 +252,9 @@ void rgenMain()
 
             // ── NEE: one-sample MIS（灯 50% / HDR 环境 50%）──
             // 注入逐帧蒙特卡洛噪声使 RR 恢复强累积，消除亮区抖动。
-            bool sampleLights = (rand(seed) <= 0.5f);
+            float pLight = (lightCount > 0u) ? (hasEnv ? 0.5f : 1.0f) : 0.0f;
+            float pEnv   = (hasEnv) ? (lightCount > 0u ? 0.5f : 1.0f) : 0.0f;
+            bool sampleLights = (pLight > 0.0f) && (rand(seed) < pLight);
 
             if (sampleLights && lightCount > 0u)
             {
@@ -280,8 +291,9 @@ void rgenMain()
                     float3 shadowTrans = traceShadowTransmission(shadowOrigin, toL, dist,
                                                                  isInsideVolume, volumeSigma);
                     // ×lightCount 补偿单灯选取；×2.0 = MIS 权重（1/0.5）
+                    float pLightFull = max(pLight / float(lightCount), 1e-6f);
                     radiance += throughput * bsdf_nee * NdotL * Lcolor * shadowTrans
-                              * float(lightCount) * 2.0f;
+                              / pLightFull;
                 }
             }
             else if (hasEnv)
@@ -317,8 +329,11 @@ void rgenMain()
                     float3 shadowTrans = traceShadowTransmission(shadowOrigin, toL, 1e34f,
                                                                  isInsideVolume, volumeSigma);
                     // ×2.0 = MIS coin weight（1/0.5）；radiance/pdf 为 importance 采样估计
-                    radiance += throughput * bsdf_nee * NdotL * (envRadiance / envPdf)
-                              * shadowTrans * 2.0f;
+                    float pEnvFull = max(pEnv * envPdf, 1e-6f);
+                    float pBsdf = evaluateBSDFPdf(mat, N, V, toL);
+                    float mis = (pEnv > 0.0f) ? powerHeuristic(pEnvFull, pBsdf) : 1.0f;
+                    radiance += throughput * bsdf_nee * NdotL * (envRadiance / pEnvFull)
+                              * shadowTrans * mis;
                 }
             }
 
@@ -370,6 +385,9 @@ void rgenMain()
             if (pdf <= 0.0f || NdotL_new <= 0.0f) break;
             if (!isTransparent && dot(N_flat, newDir) <= 0.0f) break;
             throughput *= bsdf * NdotL_new / pdf;
+            prevBsdfPdf = pdf;
+            prevEnvProb = pEnv;
+            prevWasBsdf = true;
 
             // ── Ray offset: transmission vs reflection ──
             bool isTransmission = (dot(newDir, Ngeo) < 0.0f);

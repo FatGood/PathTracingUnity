@@ -430,6 +430,38 @@ float3 sampleBSDF(VPT_Material mat, float3 N, float3 V,
     return bsdf;
 }
 
+// PDF of the same mixed diffuse/GGX distribution used by sampleBSDF.
+// Keeping this beside the sampler avoids mismatched MIS weights.
+float evaluateBSDFPdf(VPT_Material mat, float3 N, float3 V, float3 L)
+{
+    float NdotV = max(dot(N, V), 0.0f);
+    float NdotL = max(dot(N, L), 0.0f);
+    if (NdotV <= 0.0f || NdotL <= 0.0f) return 0.0f;
+
+    float3 F0 = specularF0(mat.albedo.rgb, mat.metallic);
+    float f0 = dot(F0, float3(1.0f / 3.0f));
+    float fr = f0 + (1.0f - f0) * pow(1.0f - NdotV, 5.0f);
+    float pSpec = max(mat.metallic, (1.0f - mat.metallic) * clamp(fr, 0.0f, 1.0f));
+    float pd = 1.0f - clamp(pSpec, 0.0f, 1.0f);
+
+    float3 H = normalize(L + V);
+    float NdotH = max(dot(N, H), 0.0f);
+    float VdotH = max(dot(V, H), 0.0f);
+    float a = mat.roughness * mat.roughness;
+    float a2 = a * a;
+    float D = D_GGX(NdotH, a2);
+    float pdfDiffuse = NdotL / PI;
+    float pdfSpec = (VdotH > 0.0f) ? D * NdotH / (4.0f * VdotH) : 0.0f;
+    return pd * pdfDiffuse + (1.0f - pd) * pdfSpec;
+}
+
+float powerHeuristic(float a, float b)
+{
+    float aa = a * a;
+    float bb = b * b;
+    return aa / max(aa + bb, 1e-8f);
+}
+
 // ══════════════════════════════════════════════════════════════
 //  Transparent BSDF: lobe weights / BTDF
 // ══════════════════════════════════════════════════════════════
@@ -911,4 +943,11 @@ float2 sphericalUV(float3 dir)
     float u = (phi + PI) / (2.0f * PI);
     float v = acos(clamp(dir.y, -1.0f, 1.0f)) / PI;
     return float2(u, v);
+}
+
+float environmentPdf(Sampler2D<float4> hdrTex, float3 dir)
+{
+    float2 uv = sphericalUV(dir);
+    float4 texel = hdrTex.SampleLevel(uv, 0.0f);
+    return max(texel.a, 0.0f);
 }
