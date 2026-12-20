@@ -1,5 +1,9 @@
 # PT 体积雾（AABB 雾盒）接入实现方案
 
+> **2026-12-02 更新**：本方案的 ray marching 已被 froxel 取代（见 `doc/PT体积雾_froxel改造可行性调研.md`）。
+> 本文保留为 marching 时期的历史记录；代码里的 `fogStepSize` / `MAX_FOG_STEPS` / `BoxExitDistance`
+> 已删除，`fogRgen` 现在是 froxel 的 resolve，Inspector 参数是 `fogVolumeSlices` / `fogVolumeFar`。
+
 > 目标：在现有 **PT + DLSS RR + PostGraph** 管线上接入「体积雾盒」，以**单次散射 + 消光的合成层**形式工作。
 > 状态：**实施中**（2026-12-02）：S0 跳过，**S1 / S2 / S3 已完成并验收**，S3 的可见性已改为 ray marching（见 §4.3 修订、§13）。
 > 前置：`doc/PT体积雾接入可行性调研.md`（形态 A~E 的调研）。本文是该调研里**新增的形态 F**：按本项目的实际取舍裁剪后的落地版，两者冲突时以本文为准。
