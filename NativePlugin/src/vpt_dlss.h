@@ -39,7 +39,7 @@ extern "C" {
     /// normalRoughPtr: GBuffer1 (normal.xyz + roughness.w)
     /// linearDepthPtr: 视空间线性深度 RT
     /// diffuseAlbedoPtr/specularAlbedoPtr: RR albedo G-buffer（RGBA16F，输入分辨率）
-    /// specGuidePtr: RR specular guide（RGBA16F：xyz=镜面射线方向，w=命中距离/米）
+    /// specGuidePtr: R32F 反射距离或对照用 RGBA16F 方向与距离
     /// viewMatrix/projMatrix: float[16] 行主序（不含 jitter）
     void VPT_DLSS_PrepareRRDispatch_Internal(
         void* colorLowPtr, void* motionLowPtr, void* linearDepthPtr, void* outputHighPtr,

@@ -57,7 +57,7 @@ struct BLASResource
     uint32_t                    refitCount = 0;
 };
 
-// 每实例元数据（64B，与 GLSL InstanceInfo 结构对齐）
+// 每实例元数据（112B，与 GLSL InstanceInfo 结构对齐）
 struct InstanceInfo
 {
     float    transformRow0[4];  // 16B — object→world 3x4 行主序
@@ -66,10 +66,10 @@ struct InstanceInfo
     uint32_t vertexOffset;      // 4B — 在统一顶点缓冲中的起始偏移（顶点数）
     uint32_t indexOffset;       // 4B — 在统一索引缓冲中的起始偏移（索引数）
     uint32_t materialID;        // 4B
-    uint32_t pad;               // 4B
-    // 合计 64B
+    uint32_t skinnedThisFrame;  // 4B
+    float previousTransform[12];
 };
-static_assert(sizeof(InstanceInfo) == 64, "InstanceInfo must be 64 bytes");
+static_assert(sizeof(InstanceInfo) == 112, "InstanceInfo must be 112 bytes");
 
 static BufferResource  s_UnifiedVertexBuffer;
 static BufferResource  s_UnifiedIndexBuffer;
@@ -597,6 +597,13 @@ static void DestroyTLASRingResources(VkDevice device)
 static bool EnsureTLASResources(VkDevice device, VkPhysicalDevice gpu, uint32_t capacity)
 {
     if (capacity == 0) capacity = 1;
+    // Each ring slice is bound as a separate storage-buffer range. 112-byte
+    // records alone do not guarantee the device's required offset alignment.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    const uint32_t alignment = uint32_t(props.limits.minStorageBufferOffsetAlignment);
+    const uint32_t records = alignment > 16 ? alignment / 16 : 1;
+    capacity = (capacity + records - 1) & ~(records - 1);
     if (capacity <= s_InstanceCapacity && s_InstanceCapacity > 0)
         return true;
 
@@ -690,6 +697,9 @@ static bool EnsureTLASResources(VkDevice device, VkPhysicalDevice gpu, uint32_t 
 // CPU 侧：把实例数据写入指定槽位的 host 映射内存（零分配、零同步）
 static bool s_InvalidBlasIDWarned = false;   // 越界 blasID 只告警一次（避免每帧刷屏）
 
+// Unity invalidates RR history when active instance ordering changes.
+static std::vector<uint32_t>        s_PendingSkinUpdates;    // 待蒙皮 dispatch 的 blasID（同帧重复推送原位覆盖）
+static std::vector<VPT_InstanceData> s_PreviousInstances;
 static void WriteInstanceData(const VPT_InstanceData* instances, int32_t instanceCount, uint32_t ringIdx)
 {
     VkDeviceSize instOff = (VkDeviceSize)ringIdx * s_InstanceCapacity * sizeof(VkAccelerationStructureInstanceKHR);
@@ -756,8 +766,18 @@ static void WriteInstanceData(const VPT_InstanceData* instances, int32_t instanc
         infoData[i].vertexOffset = s_MeshVertexOffsets[blasID];
         infoData[i].indexOffset  = s_MeshIndexOffsets[blasID];
         infoData[i].materialID   = src.materialID;
-        infoData[i].pad          = 0;
+        // A disabled or unregistered skinned mesh still has last frame's
+        // vertex padding. Its transform may move, but its vertices did not.
+        infoData[i].skinnedThisFrame = s_BLASes[blasID].allowUpdate &&
+            std::find(s_PendingSkinUpdates.begin(), s_PendingSkinUpdates.end(), blasID)
+                != s_PendingSkinUpdates.end();
+        const bool same = s_PreviousInstances.size() == size_t(instanceCount)
+                       && s_PreviousInstances[i].blasID == src.blasID;
+        memcpy(infoData[i].previousTransform,
+               same ? s_PreviousInstances[i].transform : src.transform, sizeof(src.transform));
     }
+    if (instanceCount > 0) s_PreviousInstances.assign(instances, instances + instanceCount);
+    else s_PreviousInstances.clear();
 }
 
 // GPU 侧：向 cmd 录制 InstanceInfo 上传 + TLAS 重建（目标槽位 ringIdx）
@@ -870,7 +890,6 @@ struct SkinMeshResource
     void*        jointMapped  = nullptr;
 };
 static std::vector<SkinMeshResource> s_SkinMeshes;          // 已注册蒙皮 mesh（按 blasID 查找）
-static std::vector<uint32_t>        s_PendingSkinUpdates;    // 待蒙皮 dispatch 的 blasID（同帧重复推送原位覆盖）
 static bool                         s_SkinPending     = false;
 static uint32_t                     s_JointRing        = 0;   // 当前关节矩阵写入槽位
 static bool                         s_SkinNotRegisteredWarned = false;
@@ -1313,6 +1332,16 @@ void VPTScene::RecordGPUSkinningIfNeeded(VkCommandBuffer cmd)
     if (!s_SkinPending || cmd == VK_NULL_HANDLE || s_PendingSkinUpdates.empty())
         return;
 
+    // Read the previous skinned position before overwriting it. Order against
+    // earlier RT/AS reads as well as skinning and initial vertex uploads.
+    VkMemoryBarrier previous{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    previous.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    previous.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &previous, 0, nullptr, 0, nullptr);
+
     // Barrier A: host 写关节矩阵 → compute 读
     VkMemoryBarrier hostToCompute{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     hostToCompute.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
@@ -1640,6 +1669,7 @@ bool VPTScene::RecordSceneUpdateIfNeeded(VkCommandBuffer cmd)
 
     // ── TLAS 环形资源分配（静态拓扑变化时一次性）+ 首次构建（槽位 0）──
     VPTTrace::Stage("scene:build-tlas");
+    s_PreviousInstances.clear();
     const int32_t instanceCount = (int32_t)s_PendingSceneInstances.size();
     if (EnsureTLASResources(device, gpu, (uint32_t)(instanceCount > 0 ? instanceCount : 1)))
     {

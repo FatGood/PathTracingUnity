@@ -12,7 +12,7 @@ using URPPT.Rendering;
 /// 管线（全部路径追踪计算都在 native Vulkan 插件侧）：
 ///   1. native Vulkan RT pipeline PT → OutputRT(radiance) + GBuffer0(pos+depth) +
 ///                                  GBuffer1(normal+rough) + Diffuse/Specular Albedo（RR 材质分解）
-///   2. MotionVector kernel       → MotionVectorRT + LinearDepthRT（DLSS RR 辅助图）
+///   2. MotionVector kernel       → MotionVectorRT + LinearDepthRT + ReflectionRT
 ///   3. NGX DLSS RR Evaluate（native）→ 全分辨率输出
 ///   4. 后置段 PostGraph：Bloom（线性 HDR 泛光）→ Tonemap → Blit 到相机颜色目标
 ///
@@ -37,15 +37,12 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     public bool onlyGameCamera = true;
 
     [Header("路径追踪")]
-    [Tooltip("DLSS 辅助数据计算着色器（只含 MotionVector kernel：G-buffer → 运动矢量 + 深度）。\n" +
+    [Tooltip("DLSS 辅助数据计算着色器（从 G-buffer 生成运动矢量、线性深度和反射距离）。\n" +
              "仅在启用 DLSS 时需要；留空则关闭 DLSS 后仍可正常显示 PT 结果。")]
     public ComputeShader motionVectorShader;
 
     [Tooltip("输出中间 RenderTexture 的格式（native 侧写入，需支持 UAV）")]
     public RenderTextureFormat outputFormat = RenderTextureFormat.ARGBHalf;
-
-    [Tooltip("线程组大小（每组的像素数 = groupXY²），用于 MotionVector kernel 的 dispatch")]
-    public int groupXY = 8;
 
     [Tooltip("最大弹射深度（光线反弹次数），传给 native 侧路径追踪")]
     [Range(1, 32)] public int maxDepth = 8;
@@ -132,6 +129,14 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     [Tooltip("质量模式：0=Quality(1.5x) 1=Balanced(1.7x) 2=Performance(2x) 3=UltraPerformance(3x)")]
     [Range(0, 3)] public int dlssQualityMode = 1;
 
+    [Tooltip("仅供对照。恢复旧的 NGX Y 抖动方向，PT 采样位置保持不变。")]
+    public bool legacyJitterY;
+    [Tooltip("仅供对照。默认提交 R32F 反射距离，开启后提交方向与距离的 RGBA16F 组合。")]
+    public bool packedReflectionGuide;
+
+    internal int HistoryRevision { get; private set; }
+    public void ResetDlssHistory() => HistoryRevision++;
+
     [Header("后置段（Bloom / Tonemap）")]
     [Tooltip("后置段参数资产：泛光阈值/强度/级数、tonemap 曲线。留空时使用内置默认值（与资产默认值一致）。\n" +
              "参数不写进本 Renderer 资产，避免共享的 URP-PathTrace-Renderer.asset 不断膨胀。")]
@@ -145,16 +150,13 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     [Tooltip("每隔多少帧汇总打印一次 GPU 分段平均耗时")]
     [Range(10, 300)] public int gpuTimingLogInterval = 60;
 
-    /// <summary>按质量模式计算精确渲染尺寸（输出像素 -> 渲染像素）。</summary>
-    /// <remarks>RR 严格要求渲染分辨率精确匹配预设倍率（1.5/1.7/2/3x），否则 CreateFeature
-    /// 返回 FAIL_InvalidParameter。整数除法避免浮点截断误差（0.58*1920=1113，
-    /// 而 1.7x 的精确值是 1920*10/17=1129）。</remarks>
+    // Fallback only when NGX cannot report optimal dimensions.
     public static void RenderSizeOf(int mode, int outW, int outH, out int w, out int h)
     {
         switch (mode)
         {
             case 0:  w = outW * 2 / 3;   h = outH * 2 / 3;   break; // Quality 1.5x
-            case 1:  w = outW * 10 / 17; h = outH * 10 / 17; break; // Balanced 1.7x
+            case 1:  w = outW * 58 / 100; h = outH * 58 / 100; break; // Balanced
             case 2:  w = outW / 2;       h = outH / 2;       break; // Performance 2x
             default: w = outW / 3;       h = outH / 3;       break; // Ultra Performance 3x
         }
@@ -162,7 +164,7 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
         h = Mathf.Max(1, h);
     }
 
-    // ── Halton 序列抖动生成器（32 相位循环，用于 DLSS 时域抖动） ──
+    // ── Halton 序列抖动生成器（至少 32 相位，用于 DLSS 时域抖动） ──
     // 返回 [-0.5, 0.5] 范围的亚像素偏移（渲染像素空间）
     private static float Halton(int index, int haltonBase)
     {
@@ -175,10 +177,16 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
         return r - 0.5f;
     }
 
-    /// <summary>获取当前帧的 Halton(2,3) 抖动偏移（32 相位循环）</summary>
-    public static Vector2 GetJitter(int frameCount)
+    /// <summary>获取当前帧的 Halton(2,3) 抖动偏移（至少 32 相位）</summary>
+    public static int JitterPhaseCount(int width, int height, int outputWidth, int outputHeight)
     {
-        int phase = (frameCount % 32) + 1;
+        float ratio = Mathf.Max((float)outputWidth / width, (float)outputHeight / height);
+        return Mathf.Max(32, Mathf.CeilToInt(8f * ratio * ratio));
+    }
+
+    public static Vector2 GetJitter(int frameCount, int phaseCount = 32)
+    {
+        int phase = (frameCount % phaseCount) + 1;
         return new Vector2(Halton(phase, 2), Halton(phase, 3));
     }
 
@@ -350,7 +358,15 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
     // ── DLSS 辅助 kernel ──
     private ComputeShader _resolvedShader;
-    private int _kMotionVector;
+    private int _kMotionVector, _kMotionVectorPacked;
+    private RenderTexture _reflectionRT;
+    private bool _prevPacked, _prevLegacyY, _initFailed;
+    private int _prevFrame, _prevSceneRevision, _prevHistoryRevision;
+    private Camera _prevCamera;
+    private ModelManager _prevManager;
+    private Vector3 _prevPosition;
+    private Quaternion _prevRotation;
+    private float _prevFov;
 
     // ── Render Targets（按渲染分辨率维护） ──
     private RenderTexture _outputRT;          // native PT radiance 输出
@@ -359,7 +375,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
     // ── DLSS RR albedo G-buffer（无条件创建：native binding 14/15 descriptor 必须始终有效）──
     private RenderTexture _diffuseAlbedoRT;   // 低分辨率 ARGBHalf，albedo*(1-metallic)
     private RenderTexture _specularAlbedoRT;  // 低分辨率 ARGBHalf，EnvBRDFApprox(F0, roughness², NoV)
-    private RenderTexture _specGuideRT;       // 低分辨率 ARGBHalf，RR specular guide（xyz=镜面方向, w=命中距离）
+    private RenderTexture _specGuideRT;       // 低分辨率 ARGBHalf，PT 辅助数据（xyz=上一帧减当前世界位置, w=反射距离）
     // ── 体积雾合成层（固定输出分辨率，与 DLSS 开关无关；native binding 19 必须始终有效）──
     private RenderTexture _fogRT;             // 输出分辨率 ARGBHalf，rgb=S(散射), a=T(透射)
 
@@ -380,7 +396,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
     private const int FogWarmupFrames = 8;
     private int _fogValidFromFrame;
 
-    private bool _hasPrev;         // 是否已渲染过上一帧（DLSS reset 标志）
+    private bool _hasPrev;         // 上一帧是否实际提交了 RR
     private bool _warnedNoMotionVector;  // motionVectorShader 缺失只告警一次
 
     // ── GPU 分段计时（native vkCmdWriteTimestamp → 每帧轮询，约 2 帧延迟） ──
@@ -413,6 +429,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         {
             _resolvedShader = cs;
             _kMotionVector = cs.FindKernel("MotionVector");
+            _kMotionVectorPacked = cs.FindKernel("MotionVectorPacked");
         }
         return cs;
     }
@@ -439,18 +456,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
         // ── 1. 相机参数 ──
         Camera camera = renderingData.cameraData.camera;
-        // ── DLSS 低分辨率渲染：dispatch / RT / uniform 均用低分辨率，
-        //    最终 Blit 到全分辨率 colorTarget 时由 Bilinear 上采样 ──
-        // 尺寸精确匹配 DLSS 预设倍率（RR 严格校验；SR 同样兼容）
-        int w, h;
-        if (_feature.dlssEnabled)
-            PathTraceRendererFeature.RenderSizeOf(_feature.dlssQualityMode,
-                camera.pixelWidth, camera.pixelHeight, out w, out h);
-        else
-        {
-            w = camera.pixelWidth;
-            h = camera.pixelHeight;
-        }
+        int w = camera.pixelWidth, h = camera.pixelHeight;
         if (w <= 0 || h <= 0) return;
 
         Matrix4x4 camToWorld = camera.cameraToWorldMatrix;
@@ -458,63 +464,48 @@ public class PathTraceRenderPass : ScriptableRenderPass
         Matrix4x4 curView = camera.worldToCameraMatrix;
         Matrix4x4 curProj = camera.projectionMatrix;
 
-        // ── DLSS 抖动：Halton(2,3) 32 相位循环，渲染像素空间 [-0.5,0.5] ──
-        // NGX 要求传出的 jitter 与渲染 jitter 数值一致且单位为输出像素
-        Vector2 jitter = _feature.dlssEnabled
-            ? PathTraceRendererFeature.GetJitter(Time.frameCount)
-            : Vector2.zero;
-
-        // ── 当前帧 viewProj（用于重投影；静态时 == 上一帧 viewProj → 恒等映射）──
-        Matrix4x4 prevViewProj = _prevProj * _prevView;
-
-        // ── 维护所有 RT ──
-        VptTrace.Stage("Execute:EnsureRTs");
-        EnsureRTs(w, h, camera.pixelWidth, camera.pixelHeight);
-
-        // ── DLSS RR 初始化/重建 ──
-        // 当 DLSS 开关、质量模式、分辨率变化时触发重建。
-        // 注意：NGX CreateFeature 现在由 native 在渲染事件里、用 Unity 的命令缓冲录制
-        // （VPT_DLSS_Init 只负责排队），所以这里多了"排队中"的中间态：
-        //   _dlssInitPending → 等 VPT_DLSS_QueryStatus 确认后再置 _dlssInitialized。
+        // NGX selects the exact input size synchronously. Feature creation is deferred
+        // to the render thread. Both stages must use the same dimensions.
+        bool settingsChanged = _dlssOutW != w || _dlssOutH != h || _dlssQuality != _feature.dlssQualityMode
+            || _prevPacked != _feature.packedReflectionGuide;
+        if (!_feature.dlssEnabled || settingsChanged)
+        {
+            if (_dlssInitialized || _dlssInitPending || _initFailed)
+                NativeBridge.VPT_DLSS_Destroy();
+            _dlssInitialized = _dlssInitPending = _initFailed = _hasPrev = false;
+        }
         if (_feature.dlssEnabled)
         {
-            bool needReinit = !_dlssInitialized && !_dlssInitPending
-                || (_dlssInitialized
-                    && (_dlssRenderW != w || _dlssRenderH != h
-                        || _dlssOutW != camera.pixelWidth || _dlssOutH != camera.pixelHeight
-                        || _dlssQuality != _feature.dlssQualityMode));
-
-            if (needReinit)
+            if (!_dlssInitialized && !_dlssInitPending && !_initFailed)
             {
                 VptTrace.Stage("Execute:DLSS-Init");
-                VptTrace.Line("Execute: DLSS reinit begin (" + w + "x" + h + ")");
-                if (_dlssInitialized)
-                    NativeBridge.VPT_DLSS_Destroy();
-                _dlssInitialized = false;
-                _dlssInitPending = false;
-                _dlssPendingW = w;
-                _dlssPendingH = h;
-                _dlssPendingOutW = camera.pixelWidth;
-                _dlssPendingOutH = camera.pixelHeight;
-                _dlssPendingQuality = _feature.dlssQualityMode;
-
+                _dlssOutW = w;
+                _dlssOutH = h;
+                _dlssQuality = _feature.dlssQualityMode;
+                PathTraceRendererFeature.RenderSizeOf(_dlssQuality, _dlssOutW, _dlssOutH, out w, out h);
                 int result = NativeBridge.VPT_DLSS_Init(
                     w, h, camera.pixelWidth, camera.pixelHeight, _feature.dlssQualityMode);
                 if (result == 0)
                 {
-                    // 已排队：真正的创建在 native 的事件回调里完成
+                    NativeBridge.VPT_DLSS_GetOptimalSettings(out var settings);
+                    if (settings.width > 0 && settings.height > 0)
+                    {
+                        w = settings.width;
+                        h = settings.height;
+                    }
+                    else Debug.LogWarning($"[PathTrace] RR Optimal Settings unavailable, using {w}x{h}.");
                     _dlssInitPending = true;
-                }
-                else if (result == -2)
-                {
-                    // RR 不支持（需 RTX 显卡 + 新版驱动）
-                    Debug.LogWarning("[PathTrace] DLSS RR not supported on this GPU/driver, falling back to plain Blit.");
                 }
                 else
                 {
-                    Debug.LogWarning("[PathTrace] DLSS RR init failed, falling back to plain Blit.");
+                    _initFailed = true;
+                    Debug.LogWarning($"[PathTrace] DLSS RR init failed ({result}), using plain Blit.");
                 }
+                _dlssRenderW = w;
+                _dlssRenderH = h;
             }
+            w = _dlssRenderW;
+            h = _dlssRenderH;
 
             // 轮询延迟创建结果
             if (_dlssInitPending && !_dlssInitialized)
@@ -526,39 +517,45 @@ public class PathTraceRenderPass : ScriptableRenderPass
                 {
                     _dlssInitPending = false;
                     _dlssInitialized = true;
-                    _dlssRenderW = _dlssPendingW;
-                    _dlssRenderH = _dlssPendingH;
-                    _dlssOutW = _dlssPendingOutW;
-                    _dlssOutH = _dlssPendingOutH;
-                    _dlssQuality = _dlssPendingQuality;
+                    _hasPrev = false;
                     Debug.Log($"[PathTrace] DLSS RR initialized: {_dlssRenderW}x{_dlssRenderH} -> " +
                               $"{_dlssOutW}x{_dlssOutH} (quality={_dlssQuality})");
                 }
                 else if (status < 0)
                 {
                     _dlssInitPending = false;
+                    _initFailed = true;
                     Debug.LogWarning("[PathTrace] DLSS RR init failed (native CreateFeature), " +
                                      "falling back to plain Blit.");
                 }
             }
         }
-        else if (_dlssInitialized || _dlssInitPending)
-        {
-            // DLSS 被关闭（或关闭时还在排队创建）时销毁并清状态
-            NativeBridge.VPT_DLSS_Destroy();
-            _dlssInitialized = false;
-            _dlssInitPending = false;
-        }
+
+        VptTrace.Stage("Execute:EnsureRTs");
+        EnsureRTs(w, h, camera.pixelWidth, camera.pixelHeight);
+        ComputeShader cs = _feature.dlssEnabled ? ResolveKernels() : null;
+        bool useDlssOutput = _feature.dlssEnabled && _dlssInitialized && cs != null;
+        int phases = PathTraceRendererFeature.JitterPhaseCount(w, h, camera.pixelWidth, camera.pixelHeight);
+        Vector2 jitter = useDlssOutput
+            ? PathTraceRendererFeature.GetJitter(Time.frameCount, phases) : Vector2.zero;
+
+        // Register this frame's skinning work before marking the corresponding
+        // instances as having valid previous-vertex data in their TLAS slice.
+        VptTrace.Stage("Execute:SyncSkinnedMeshes");
+        mm.SyncSkinnedMeshesNative();
 
         // ── 动态场景：同步实例变换 → native 每帧重建 TLAS（必须在 PrepareDispatch 之前，
         //    使 descriptor 指向本帧槽位）──
         VptTrace.Stage("Execute:SyncInstances");
         mm.SyncInstancesNative();
-
-        // ── 骨骼动画：关节矩阵 → native 蒙皮 compute + BLAS refit（同样必须
-        //    先于 PrepareDispatch，refit/TLAS 重建均在该帧命令流内录制）──
-        VptTrace.Stage("Execute:SyncSkinnedMeshes");
-        mm.SyncSkinnedMeshesNative();
+        // Treat hard cuts separately from continuous animation and camera motion.
+        bool reset = !_hasPrev || _prevFrame + 1 != Time.frameCount || camera != _prevCamera
+            || mm != _prevManager || _prevSceneRevision != mm.SceneRevision
+            || _prevHistoryRevision != _feature.HistoryRevision || _prevLegacyY != _feature.legacyJitterY
+            || Vector3.SqrMagnitude(camera.transform.position - _prevPosition) > 25f
+            || Quaternion.Angle(camera.transform.rotation, _prevRotation) > 45f
+            || Mathf.Abs(camera.fieldOfView - _prevFov) > 10f;
+        Matrix4x4 prevViewProj = reset ? curProj * curView : _prevProj * _prevView;
 
         int lightCount = (LightManager.Instance != null && LightManager.Instance.Lights != null)
             ? LightManager.Instance.Lights.Length : 0;
@@ -606,11 +603,11 @@ public class PathTraceRenderPass : ScriptableRenderPass
                 _feature.ambientColor.g,
                 _feature.ambientColor.b
             },
-            // CameraData.pad → CameraUBO.ambientPad.w，数值传递三个功能位。
-            pad = !_feature.enableSkinSSS ? 0 :
+            // Low three bits select skin modes. Bit 3 enables the RR guide ray.
+            pad = (useDlssOutput ? 8 : 0) | (!_feature.enableSkinSSS ? 0 :
                   (_feature.enableBurley ? 1 : 0) |
                   (_feature.enableSingleScattering ? 2 : 0) |
-                  (_feature.enableBoundaryTransmission ? 4 : 0),
+                  (_feature.enableBoundaryTransmission ? 4 : 0)),
             envIntensity = _feature.envIntensity,
             envRotation = _feature.envRotation * Mathf.Deg2Rad,
             // 体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写为实际上传数量）,
@@ -652,7 +649,6 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
         // ═══ 阶段 1.5：MotionVector + 线性深度（DLSS RR 专用） ═══
         // 读当前帧 GBufferPosDepth + PrevViewProj，输出运动矢量 + 视空间线性深度
-        ComputeShader cs = _feature.dlssEnabled ? ResolveKernels() : null;
         if (cs == null && _feature.dlssEnabled && !_warnedNoMotionVector)
         {
             _warnedNoMotionVector = true;
@@ -660,27 +656,33 @@ public class PathTraceRenderPass : ScriptableRenderPass
                               "将退化为 Bilinear 上采样。");
         }
 
-        if (cs != null)
+        if (useDlssOutput)
         {
             VptTrace.Stage("Execute:MotionVector");
-            int gx = (w + _feature.groupXY - 1) / _feature.groupXY;
-            int gy = (h + _feature.groupXY - 1) / _feature.groupXY;
-
+            int kernel = _feature.packedReflectionGuide ? _kMotionVectorPacked : _kMotionVector;
+            int gx = (w + 7) / 8, gy = (h + 7) / 8;
+            cmd.SetComputeIntParam(cs, "ResetHistory", reset ? 1 : 0);
+            cmd.SetComputeMatrixParam(cs, "CameraToWorld", camToWorld);
+            cmd.SetComputeMatrixParam(cs, "InvProjection", invProj);
+            cmd.SetComputeVectorParam(cs, "SampleOffset", new Vector4(jitter.x, -jitter.y, 0, 0));
+            cmd.SetComputeTextureParam(cs, kernel, "WorldDeltaDistance", _specGuideRT);
+            cmd.SetComputeTextureParam(cs, kernel, "SpecularGuideOut", _reflectionRT);
+            if (_feature.packedReflectionGuide)
+                cmd.SetComputeTextureParam(cs, kernel, "NormalRough", _gbuffer1);
             cmd.SetComputeIntParam(cs, "Width", w);
             cmd.SetComputeIntParam(cs, "Height", h);
             cmd.SetComputeFloatParam(cs, "FarPlane", camera.farClipPlane);
             cmd.SetComputeMatrixParam(cs, "PrevViewProj", prevViewProj);
             cmd.SetComputeMatrixParam(cs, "CurViewProj", curProj * curView);
-            cmd.SetComputeTextureParam(cs, _kMotionVector, "GBufferPosDepth", _gbuffer0);
-            cmd.SetComputeTextureParam(cs, _kMotionVector, "MotionVectorOut", _motionVectorRT);
-            cmd.SetComputeTextureParam(cs, _kMotionVector, "LinearDepthOut", _linearDepthRT);
-            cmd.DispatchCompute(cs, _kMotionVector, gx, gy, 1);
+            cmd.SetComputeTextureParam(cs, kernel, "GBufferPosDepth", _gbuffer0);
+            cmd.SetComputeTextureParam(cs, kernel, "MotionVectorOut", _motionVectorRT);
+            cmd.SetComputeTextureParam(cs, kernel, "LinearDepthOut", _linearDepthRT);
+            cmd.DispatchCompute(cs, kernel, gx, gy, 1);
         }
 
         // ══════════════════════════════════════════════════════════════
         //  阶段 2：NGX DLSS RR 重建
         // ══════════════════════════════════════════════════════════════
-        bool useDlssOutput = _feature.dlssEnabled && _dlssInitialized && cs != null;
         if (useDlssOutput)
         {
             // RR: 1spp 噪声 color + linearDepth + normalRough + albedo + 相机矩阵
@@ -689,9 +691,9 @@ public class PathTraceRenderPass : ScriptableRenderPass
             float[] projMat = MatrixToFloat16(curProj);
             IntPtr dlssPtr = NativeBridge.PrepareDLSSRRDispatch(
                 _outputRT, _motionVectorRT, _linearDepthRT, _dlssOutputRT,
-                _gbuffer1, _diffuseAlbedoRT, _specularAlbedoRT, _specGuideRT,
+                _gbuffer1, _diffuseAlbedoRT, _specularAlbedoRT, _reflectionRT,
                 w, h, camera.pixelWidth, camera.pixelHeight,
-                jitter.x, jitter.y, _hasPrev ? 0 : 1,
+                jitter.x, _feature.legacyJitterY ? -jitter.y : jitter.y, reset ? 1 : 0,
                 viewMat, projMat);
             cmd.IssuePluginEvent(dlssPtr, NativeBridge.EventDlss);
         }
@@ -723,7 +725,16 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // ── 更新上一帧矩阵 ──
         _prevView = curView;
         _prevProj = curProj;
-        _hasPrev = true;
+        _hasPrev = useDlssOutput;
+        _prevCamera = camera;
+        _prevManager = mm;
+        _prevSceneRevision = mm.SceneRevision;
+        _prevHistoryRevision = _feature.HistoryRevision;
+        _prevLegacyY = _feature.legacyJitterY;
+        _prevFrame = Time.frameCount;
+        _prevPosition = camera.transform.position;
+        _prevRotation = camera.transform.rotation;
+        _prevFov = camera.fieldOfView;
 
         VptTrace.Stage("idle");
     }
@@ -1073,10 +1084,10 @@ public class PathTraceRenderPass : ScriptableRenderPass
     public void Dispose()
     {
         // 销毁 DLSS feature
-        if (_dlssInitialized)
+        if (_dlssInitialized || _dlssInitPending || _initFailed)
         {
             NativeBridge.VPT_DLSS_Destroy();
-            _dlssInitialized = false;
+            _dlssInitialized = _dlssInitPending = _initFailed = _hasPrev = false;
         }
 
         if (_postGraph != null)
@@ -1113,11 +1124,6 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
     // native 侧延迟创建（CreateFeature 在渲染事件里录制）的中间态
     private bool _dlssInitPending = false;
-    private int _dlssPendingW = -1;
-    private int _dlssPendingH = -1;
-    private int _dlssPendingOutW = -1;
-    private int _dlssPendingOutH = -1;
-    private int _dlssPendingQuality = -1;
 
     // ── 上一帧相机矩阵（DLSS 重投影用） ──
     private Matrix4x4 _prevView;
@@ -1145,7 +1151,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
     private void EnsureRTs(int w, int h, int outW, int outH)
     {
-        bool dlssChanged = _prevDlssEnabled != _feature.dlssEnabled;
+        bool dlssChanged = _prevDlssEnabled != _feature.dlssEnabled
+            || _prevPacked != _feature.packedReflectionGuide;
         bool outResChanged = _cachedOutW != outW || _cachedOutH != outH;
         if (_cachedW == w && _cachedH == h && _outputRT != null && !dlssChanged && !outResChanged)
             return;
@@ -1163,6 +1170,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // **每帧都重建全部 RT**（7 张/帧）→ Unity resource ID 耗尽 → 黑屏（BUG-004）。
         ReleaseRTs();
         _prevDlssEnabled = _feature.dlssEnabled;
+        _prevPacked = _feature.packedReflectionGuide;
+        _hasPrev = false;
 
         // DLSS 开启时，最终 Blit 源 RT 使用 Bilinear 以获得平滑上采样；
         // 关闭时使用 Point（与原始行为一致）
@@ -1188,6 +1197,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // ── DLSS 专用 RT ──
         if (_feature.dlssEnabled)
         {
+            _reflectionRT = NewRT(w, h, _prevPacked ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.RFloat);
             _motionVectorRT = NewRT(w, h, RenderTextureFormat.RGFloat);   // 低分辨率运动矢量
             _linearDepthRT  = NewRT(w, h, RenderTextureFormat.RFloat);     // 低分辨率视空间线性距离（RR 用）
             _dlssOutputRT   = NewRT(outW, outH, RenderTextureFormat.ARGBHalf, FilterMode.Bilinear);  // 全分辨率 NGX 输出
@@ -1226,6 +1236,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         Release(ref _diffuseAlbedoRT);
         Release(ref _specularAlbedoRT);
         Release(ref _specGuideRT);
+        Release(ref _reflectionRT);
         Release(ref _fogRT);
         Release(ref _fogDumpRT);
         // ── DLSS ──

@@ -304,6 +304,16 @@ public static class NativeBridge
     [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
     public static extern int VPT_DLSS_QueryStatus();
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DlssSettings
+    {
+        public int width, height, minWidth, minHeight, maxWidth, maxHeight;
+    }
+
+    // Populated by the capability callback during Init, before allocating PT textures.
+    [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
+    public static extern void VPT_DLSS_GetOptimalSettings(out DlssSettings settings);
+
     /// <summary>
     /// 查询 Vulkan 设备状态。GPU 复位（TDR / VK_ERROR_DEVICE_LOST）后会返回 1，
     /// 此时 native 已停止一切 GPU 工作，必须退出 Play 重新初始化才能恢复。

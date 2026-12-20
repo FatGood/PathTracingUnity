@@ -42,7 +42,7 @@ namespace VPTDispatch {
     static constexpr int EVENT_PATHTRACE = 1;
 
     /// Phase 1: Prepare dispatch parameters (call from C# before IssuePluginEvent)
-    /// specGuidePtr: RR specular guide（rgba16f，xyz=镜面射线方向, w=命中距离）
+    /// specGuidePtr: RR 辅助图（rgba16f，xyz=上一帧世界位置减当前位置, w=反射距离）
     /// fogPtr / fogWidth / fogHeight（**追加在末尾**，见下）：体积雾图（rgba16f，rgb=S, a=T），
     /// 尺寸 = fogWidth×fogHeight = 输出分辨率。放在参数表末尾是刻意的：旧 DLL + 新 C# 时
     /// 多出来的 3 个参数会被忽略（退化成无雾），而不是让所有指针参数整体错位。

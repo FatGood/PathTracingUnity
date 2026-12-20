@@ -147,7 +147,7 @@ struct VPT_CameraData
     int32_t  frameCount;      // 帧序号（用于时域累积）
     int32_t  maxDepth;        // 最大弹射深度
     float    ambientColor[3]; // 环境光颜色
-    float    pad;             // ambientPad.w: skin mode bits stored as a numeric float
+    float    pad;             // ambientPad.w: skin bits 0..2 and RR guide bit 3 stored as a numeric float
     float    envIntensity;    // HDR 环境光强度倍率
     float    envRotation;     // HDR 环境贴图绕 Y 轴旋转（弧度）
     // ── 体积雾全局参数（1×vec4，208B ~ 224B）──

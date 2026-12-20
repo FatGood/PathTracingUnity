@@ -70,12 +70,10 @@ void rgenMain()
 
     float3 finalRadiance = float3(0.0f);
 
-    // ── DLSS RR specular guide：先把本像素写成「无镜面信息」──
-    // 下面只有在 depth 0 真的选中镜面反射 lobe 时才会覆盖它。
-    // 写 0 而不是留旧值：guide 每帧被 RR 消费，残留上一帧的距离会让 RR 算错虚拟命中点。
+    // Primary misses represent sky at FP16_MAX.
     {
         uint2 guideCoord = storeCoordFromPixel(pixel, h);
-        specGuideImg[guideCoord] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        specGuideImg[guideCoord] = float4(0, 0, 0, 65504.0f);
     }
 
     for (uint s = 0u; s < spp; s++)
@@ -93,12 +91,6 @@ void rgenMain()
         // 单介质假设：只支持一层玻璃（教堂窗）；嵌套玻璃/玻璃内水不支持。
         bool   isInsideVolume = false;
         float3 volumeSigma    = float3(0.0f);
-
-        // ── RR specular guide 状态（每个 sample 独立）──
-        // depth 0 选中【镜面反射】lobe 时置位并把方向存下来；
-        // depth 1 拿到这条射线的命中距离后，两者一起写进 specGuideImg。
-        bool   specPending = false;
-        float3 specDir     = float3(0.0f);
 
         for (int depth = 0; depth < maxDepth; depth++)
         {
@@ -122,18 +114,6 @@ void rgenMain()
 
             bool committed = (hitPayload.hitT != INFINITE_T);
 
-            // ── DLSS RR specular guide 写出 ──
-            // 走到这里时 depth>=1，说明这一跳的射线方向是 depth-1 末尾选出来的。
-            // 若那次选中的是镜面反射 lobe，hitT 就是「从主表面沿镜面方向到命中点」的距离。
-            //   · 只在 s==0 写（与 G-buffer 一致）：spp>1 时 guide 只反映第 0 个 sample；
-            //   · miss 写 0：没有可连接的几何，让 RR 退回主表面重投影。
-            // ⚠ maxDepth==1 时循环到不了 depth 1 → guide 恒为 0（等于没接）。
-            if (depth == 1 && s == 0u && specPending)
-            {
-                uint2 guideCoord = storeCoordFromPixel(pixel, h);
-                specGuideImg[guideCoord] = float4(specDir, committed ? hitPayload.hitT : 0.0f);
-            }
-
             // ── Miss: HDR 环境贴图查找（或常数 ambient fallback）──
             if (!committed)
             {
@@ -142,9 +122,9 @@ void rgenMain()
                     uint2 storeCoord = storeCoordFromPixel(pixel, h);
                     gbufferPosDepth[storeCoord]    = float4(0.0f, 0.0f, 0.0f, 0.0f);
                     gbufferNormalRough[storeCoord] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    // sky albedo 填 0.5（RR Guide 明确建议，常见错误是 sky 未清理）
+                    // Sky defaults: diffuse 0.5, specular 0.
                     diffuseAlbedoImg[storeCoord]   = float4(0.5f, 0.5f, 0.5f, 1.0f);
-                    specularAlbedoImg[storeCoord]  = float4(0.5f, 0.5f, 0.5f, 1.0f);
+                    specularAlbedoImg[storeCoord]  = float4(0, 0, 0, 1);
                 }
                 // HDR env lookup via sphericalUV；HDR 未上传时回退常数 ambient
                 float3 envColor = hasEnv
@@ -201,7 +181,7 @@ void rgenMain()
             float  bitangentSign  = hit.tangent.w >= 0.0f ? 1.0f : -1.0f;
 
             float3 skinNormal = N;
-            uint skinModes = (mat.flags & MAT_SKIN) != 0u ? uint(cam.ambientPad.w) : 0u;
+            uint skinModes = (mat.flags & MAT_SKIN) != 0u ? (uint(cam.ambientPad.w) & 7u) : 0u;
             if (mat.attenuationColor.w <= 0.0f) skinModes &= ~1u;
             if (mat.attenuationDistance <= 0.0f) skinModes &= ~2u;
             if (mat.thickness <= 0.0f) skinModes &= ~4u;
@@ -240,6 +220,25 @@ void rgenMain()
                 // RR 需要 shading normal：有法线贴图时是扰动后的 N，无法线贴图时
                 // 是顶点插值法线；Ngeo 只用于射线偏移/可见性，不喂给 RR。
                 gbufferNormalRough[storeCoord] = float4(N, mat.roughness);
+
+                // A separate mirror ray gives a stable virtual hit even when
+                // the path samples diffuse or terminates at the first bounce.
+                // It does not consume the path's RNG or contribute radiance.
+                float distanceRR = 0.0f;
+                float3 mirror = reflect(rayDir, N);
+                if ((uint(cam.ambientPad.w) & 8u) != 0u && dot(mirror, Ngeo) > 0)
+                {
+                    RayDesc guide;
+                    guide.Origin = P;
+                    guide.Direction = mirror;
+                    guide.TMin = surfaceOffset(mat);
+                    guide.TMax = farPlane;
+                    HitPayload reflected;
+                    reflected.hitT = INFINITE_T;
+                    TraceRay(tlas, RAY_FLAG_NONE, 0xFF, 0, 0, 0, guide, reflected);
+                    distanceRR = reflected.hitT == INFINITE_T ? 65504.0f : min(reflected.hitT, 65504.0f);
+                }
+                specGuideImg[storeCoord] = float4(hit.worldDelta, distanceRR);
                 // DLSS RR albedo 分解（RR Guide 3.4）：
                 //   Diffuse  = albedo * (1 - metallic)
                 //   Specular = EnvBRDFApprox(F0, roughness^2, NdotV)，N 为扰动后 shading normal
@@ -278,8 +277,6 @@ void rgenMain()
                     break;
                 prevEnvProb = pEnv;
                 prevWasBsdf = true;
-                specPending = gloss;
-                specDir = rayDir;
                 continue;
             }
             bool sampleLights = (pLight > 0.0f) && (rand(seed) < pLight);
@@ -397,15 +394,6 @@ void rgenMain()
             else
             {
                 bsdf = sampleBSDF(mat, N, V, seed, newDir, pdf, bsdfLobe);
-            }
-
-            // ── RR specular guide：depth 0 的镜面反射 lobe → 下一跳的距离就是 guide ──
-            // 透射材质（玻璃）整体排除：折射方向不是「镜面反射方向」，喂给 RR 会被
-            // 当成镜面反射去反推虚拟点 → 反射错位。这类像素保持 0（= 退回主表面重投影）。
-            if (depth == 0 && !isTransparent && bsdfLobe == LOBE_SPECULAR_REFLECTION)
-            {
-                specPending = true;
-                specDir     = newDir;
             }
 
             float NdotL_new = max(dot(N, newDir), 0.0f);

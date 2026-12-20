@@ -115,8 +115,15 @@ static DLSSImageViewCache s_OutputView; // 全分辨率输出
 static DLSSImageViewCache s_NormalRoughView; // RR: normal.xyz + roughness.w（GBuffer1）
 static DLSSImageViewCache s_DiffuseAlbedoView;  // RR: diffuse albedo = albedo*(1-metallic)
 static DLSSImageViewCache s_SpecularAlbedoView; // RR: specular albedo = EnvBRDFApprox(F0, roughness², NoV)
-// RR: specular guide —— xyz = 镜面射线方向（世界空间，单位向量）, w = 命中距离（米）
-// 对应 NGX 的 pInSpecularRayDirectionHitDistance（一张图同时给方向和距离）
+// Scalar hit distance by default, packed direction/distance for comparison.
+static int32_t s_OptimalSettings[6]{};
+extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
+VPT_DLSS_GetOptimalSettings(int32_t* settings)
+{
+    std::lock_guard<std::recursive_mutex> guard(s_DlssMutex);
+    if (settings) memcpy(settings, s_OptimalSettings, sizeof(s_OptimalSettings));
+}
+
 static DLSSImageViewCache s_SpecGuideView;
 
 // RR 待评估参数（Phase 1 填充，Phase 2 消费）
@@ -207,7 +214,8 @@ int32_t VPT_DLSS_Init_Internal(
         return -1;
     }
 
-    if (s_DLSSReady)
+    memset(s_OptimalSettings, 0, sizeof(s_OptimalSettings));
+    if (s_DLSSReady || s_PendingCreate || s_NGXInitialized)
     {
         // 尺寸/模式变化时销毁重建
         VPT_DLSS_Destroy_Internal();
@@ -430,11 +438,8 @@ int32_t VPT_DLSS_Init_Internal(
                 return -2; // RR 不支持
             }
 
-            // ── RR 尺寸范围诊断：直接提取 capability params 中的
-            //    OptimalSettingsCallback 调用（helper 版会引入 D3D 头依赖）。
-            //    callback 只存在于 GetCapabilityParameters 返回的 params 中。
-            //    返回 snippet 推荐的渲染尺寸与动态 min/max 范围，
-            //    用于验证 CreateFeature 传入的 renderW/H 是否落在支持范围内。
+            // Use the capability callback before queuing creation. Its result
+            // is returned to Unity before allocating the input textures.
             {
                 NVSDK_NGX_PerfQuality_Value diagPQ = NVSDK_NGX_PerfQuality_Value_Balanced;
                 switch (qualityMode)
@@ -469,11 +474,23 @@ int32_t VPT_DLSS_Init_Internal(
                     float sharpness = 0.f;
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_OutWidth, &optW);
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_OutHeight, &optH);
+                    minW = maxW = optW;
+                    minH = maxH = optH;
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &maxW);
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &maxH);
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &minW);
                     NVSDK_NGX_Parameter_GetUI(capParams, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &minH);
                     NVSDK_NGX_Parameter_GetF(capParams, NVSDK_NGX_Parameter_Sharpness, &sharpness);
+                    if (optRes == NVSDK_NGX_Result_Success && optW && optH &&
+                        optW <= unsigned(outputW) && optH <= unsigned(outputH) &&
+                        optW >= minW && optH >= minH && (!maxW || optW <= maxW) && (!maxH || optH <= maxH))
+                    {
+                        renderW = int32_t(optW);
+                        renderH = int32_t(optH);
+                        const int32_t sizes[] = {renderW, renderH, int32_t(minW), int32_t(minH),
+                                                 int32_t(maxW), int32_t(maxH)};
+                        memcpy(s_OptimalSettings, sizes, sizeof(sizes));
+                    }
                     fprintf(stderr, "[VPT-DLSS] %s OptimalSettings (target=%dx%d PQ=%d): 0x%x optimal=%ux%u dynamic=[%ux%u..%ux%u] sharpness=%.2f\n",
                             d.name, outputW, outputH, (int)diagPQ, optRes,
                             optW, optH, minW, minH, maxW, maxH, sharpness);
@@ -568,25 +585,8 @@ int32_t VPT_DLSS_RecordPendingCreate(VkCommandBuffer cmd)
         default: perfQuality = NVSDK_NGX_PerfQuality_Value_Balanced; break;
     }
 
-    // RR 的 Preset_D transformer 模型（SwinDenoiser）强制要求 IsHDR，
-    // 输入颜色须为线性 HDR（路径追踪 radiance 天然满足）。
-    // DepthInverted / AutoExposure 的取舍见 2026-09-07 的修复说明：
-    // 首选组合 = 0x03（与官方参考完全一致），0x43 / 0x4b 仅作备选。
-    const int rrFlagCombos[] = {
-        NVSDK_NGX_DLSS_Feature_Flags_IsHDR
-      | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes,                    // 0x03 首选
-        NVSDK_NGX_DLSS_Feature_Flags_IsHDR
-      | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
-      | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,               // 0x43 备选（旧首选）
-        NVSDK_NGX_DLSS_Feature_Flags_IsHDR
-      | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
-      | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
-      | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,              // 0x4b 末选对照
-    };
-    const int rrComboCount = (int)(sizeof(rrFlagCombos) / sizeof(rrFlagCombos[0]));
-
-    NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
-    for (int fi = 0; fi < rrComboCount && result != NVSDK_NGX_Result_Success; fi++)
+    // Positive view depth, HDR radiance and low-res unjittered motion.
+    NVSDK_NGX_Result result;
     {
         NVSDK_NGX_DLSSD_Create_Params rrParams{};
         rrParams.InWidth              = (unsigned)s_PendingRenderW;
@@ -594,16 +594,15 @@ int32_t VPT_DLSS_RecordPendingCreate(VkCommandBuffer cmd)
         rrParams.InTargetWidth        = (unsigned)s_PendingOutputW;
         rrParams.InTargetHeight       = (unsigned)s_PendingOutputH;
         rrParams.InPerfQualityValue   = perfQuality;
-        rrParams.InFeatureCreateFlags = rrFlagCombos[fi];
+        rrParams.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+                                         NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
         rrParams.InEnableOutputSubrects = false;
         rrParams.InDenoiseMode        = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
         rrParams.InRoughnessMode      = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
         rrParams.InUseHWDepth         = NVSDK_NGX_DLSS_Depth_Type_Linear;
 
-        fprintf(stderr, "[VPT-DLSS] RR create (flags=0x%x%s): W=%u H=%u TW=%u TH=%u PQ=%d\n",
+        fprintf(stderr, "[VPT-DLSS] RR create (flags=0x%x): W=%u H=%u TW=%u TH=%u PQ=%d\n",
                 rrParams.InFeatureCreateFlags,
-                (fi == 0) ? " refFlags(noAutoExposure)" :
-                (fi == 1) ? " autoExposure-fallback" : " autoExposure+depthInv-fallback",
                 rrParams.InWidth, rrParams.InHeight,
                 rrParams.InTargetWidth, rrParams.InTargetHeight, (int)perfQuality);
 
@@ -683,6 +682,7 @@ void VPT_DLSS_Destroy_Internal()
     cleanupView(s_SpecularAlbedoView);
     cleanupView(s_SpecGuideView);
 
+    s_DlssDispatchPending = false;
     s_DLSSReady = false;
     s_DLSSParams = nullptr;
     s_PendingCreate = false;
@@ -757,7 +757,7 @@ void VPT_DLSS_PrepareRRDispatch_Internal(
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_ACCESS_SHADER_READ_BIT, "SpecularAlbedo")) return;
 
-    // SpecularGuide: read-only（RR specular ray direction + hit distance）
+    // SpecularGuide: read-only (R32F or RGBA16F)
     if (!EnsureDLSSImageView(vulkan, device, specGuidePtr, s_SpecGuideView,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_ACCESS_SHADER_READ_BIT, "SpecularGuide")) return;
@@ -818,6 +818,14 @@ void VPT_DLSS_RenderCallback()
 
     VPTGpuTimer::Mark(cmd);   // T5: DLSS 段开始（T4→T5 之间是 C# 侧的 MotionVector compute）
 
+    // The preceding Unity compute writes motion, view depth and reflection.
+    // ObserveOnly does not insert a memory dependency for their NGX reads.
+    VkMemoryBarrier guides{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    guides.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    guides.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &guides, 0, nullptr, 0, nullptr);
+
     // ── 包装 NGX 资源（共享） ──
     VkImageSubresourceRange subRange{};
     subRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -874,19 +882,14 @@ void VPT_DLSS_RenderCallback()
     // Diffuse = albedo*(1-metallic)，Specular = EnvBRDFApprox(F0, roughness², NoV)
     rrEval.pInDiffuseAlbedo  = &diffuseAlbedoRes;
     rrEval.pInSpecularAlbedo = &specularAlbedoRes;
-    // specular guide：NGX 用「RayDirection + HitDistance」这一组参数接收同一张图。
-    // RR 靠它反推虚拟命中点 P + dir*dist，对镜面分量做正确的时域重投影；
-    // 不给的话镜面只能用主表面 MV，相机一动反射就拖影。0 = 本帧无镜面几何信息。
-    rrEval.pInSpecularRayDirectionHitDistance = &specGuideRes;
-    // Jitter 取负（边缘抖动修复 2026-09-07）：
-    // 渲染侧 pt.slang 的 jitter 应用方向为 uv = (pixel + 0.5 + jitter)/res，
-    // 与 NVIDIA nvpro 官方参考（gltf_pathtrace.slang L786 subpixelJitter = jitter + 0.5）
-    // 完全一致；而官方参考传 NGX 时取负（dlss_wrapper.cpp L390
-    // InJitterOffsetX = -info.jitter.x）。此前按 +jitter 传，
-    // transformer 模型的帧间亚像素对齐每帧偏差 2×jitter（随 Halton 相位变化）
-    // → 模型边缘轻微抖动。
+    if (s_SpecGuideView.format == VK_FORMAT_R32_SFLOAT)
+        rrEval.pInSpecularHitDistance = &specGuideRes;
+    else
+        rrEval.pInSpecularRayDirectionHitDistance = &specGuideRes;
+    // PT samples at pixel + jitter, then flips Y on store. Projection jitter
+    // is the negative of the sample displacement in the stored image.
     rrEval.InJitterOffsetX = -s_PendingJitterX;
-    rrEval.InJitterOffsetY = -s_PendingJitterY;
+    rrEval.InJitterOffsetY =  s_PendingJitterY;
     rrEval.InRenderSubrectDimensions.Width  = s_PendingRenderW;
     rrEval.InRenderSubrectDimensions.Height = s_PendingRenderH;
     rrEval.InReset         = s_PendingReset;
@@ -906,6 +909,9 @@ void VPT_DLSS_RenderCallback()
     if (result != NVSDK_NGX_Result_Success)
         VPTTrace::Line("DLSS evaluate: FAILED 0x%x", (unsigned)result);
 
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 1, &guides, 0, nullptr, 0, nullptr);
     VPTGpuTimer::Mark(cmd);   // T6: DLSS Evaluate 结束（本帧最后一个标记）
 
     if (result != NVSDK_NGX_Result_Success)
@@ -920,6 +926,11 @@ bool VPT_DLSS_IsReady()
 #else // !VPT_DLSS_ENABLED
 
 // ── Stub implementations when NGX SDK is not available ──
+extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
+VPT_DLSS_GetOptimalSettings(int32_t* settings)
+{
+    if (settings) memset(settings, 0, 6 * sizeof(int32_t));
+}
 
 int32_t VPT_DLSS_Init_Internal(int32_t, int32_t, int32_t, int32_t, int32_t)
 {

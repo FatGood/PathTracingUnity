@@ -69,7 +69,7 @@ struct ImageViewCache {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 // [0]=output, [1]=gbuffer0, [2]=gbuffer1, [3]=diffuseAlbedo(RR), [4]=specularAlbedo(RR)
-// [5]=specGuide（RR specular ray direction + hit distance，zyx=方向, w=距离）
+// [5]=specGuide（xyz=上一帧世界位置减当前世界位置, w=反射距离）
 // [6]=fog（体积雾合成层，rgb=S, a=T，输出分辨率）
 static constexpr int kOutputViewCount = 7;
 static ImageViewCache s_OutputViews[kOutputViewCount];
@@ -334,7 +334,7 @@ struct PathTraceCameraUBO
     float    posFov[4];          // 16B (xyz=position, w=fov)
     float    jitterNearFar[4];   // 16B (xy=jitter, z=near, w=far)
     int32_t  frameMaxDepth[4];   // 16B (x=frameCount, y=maxDepth)
-    float    ambientPad[4];      // 16B (xyz=ambientColor, w=skin modes)
+    float    ambientPad[4];      // 16B (xyz=ambientColor, w=skin modes + RR guide)
     uint32_t lightCount;         // 4B
     uint32_t samplesPerPixel;    // 4B
     float    envIntensity;       // 4B (HDR env intensity multiplier)
@@ -686,7 +686,7 @@ static const VkFormat kOutputFormats[kOutputViewCount] = {
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 2 gbufferNormalRough
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 3 diffuseAlbedo
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 4 specularAlbedo
-    VK_FORMAT_R16G16B16A16_SFLOAT,   // 5 specGuide (RR specular dir + dist)
+    VK_FORMAT_R16G16B16A16_SFLOAT,   // 5 specGuide (RR world delta + reflection distance)
     VK_FORMAT_R16G16B16A16_SFLOAT,   // 6 fog (rgb=S, a=T)
 };
 

@@ -71,13 +71,7 @@
 [[vk::image_format("rgba16f")]] [[vk::binding(14, 0)]] RWTexture2D<float4> diffuseAlbedoImg;
 [[vk::image_format("rgba16f")]] [[vk::binding(15, 0)]] RWTexture2D<float4> specularAlbedoImg;
 
-// DLSS RR specular guide（binding 18 → VPT_DLSS 的 pInSpecularRayDirectionHitDistance）
-//   xyz = 镜面射线方向（世界空间，单位向量）
-//   w   = 该射线自主表面出发命中的世界空间距离（米）；miss / 无镜面弹射 = 0
-// 语义：RR 用它反推「虚拟命中点」 P_spec = P + dir * dist，从而对镜面分量做正确的
-// 时域重投影（否则只能拿主表面 MV 硬套，运动时反射拖影）。
-// 约定：只有 s==0 且 depth==0 选中【镜面反射】lobe 的像素写值，其余像素写 0。
-//       写 0 等于「本帧没有镜面几何信息」→ RR 退回主表面重投影，不会算错虚拟点。
+// RR auxiliary data: previous minus current world position (xyz), reflection distance (w).
 [[vk::image_format("rgba16f")]] [[vk::binding(18, 0)]] RWTexture2D<float4> specGuideImg;
 
 // ── 体积雾（AABB 雾盒合成层）────────────────────────────────────
@@ -192,7 +186,8 @@ struct InstanceInfo
     uint   vertexOffset;
     uint   indexOffset;
     uint   materialID;
-    uint   pad;
+    uint   deformable;
+    float4 prevRow0, prevRow1, prevRow2;
 };
 
 [[vk::binding(5, 0)]] StructuredBuffer<VPT_Vertex>   vertices;
@@ -788,6 +783,7 @@ void sampleLightContribution(VPT_Light L, float3 P,
 
 struct HitInfo
 {
+    float3 worldDelta;
     float3 worldPos;
     float3 normal;      // interpolated world normal
     float3 geoNormal;   // geometry face normal (world)
@@ -836,6 +832,18 @@ HitInfo reconstructHitInfo(HitPayload payload)
         dot(inst.transformRow0.xyz, objPos) + inst.transformRow0.w,
         dot(inst.transformRow1.xyz, objPos) + inst.transformRow1.w,
         dot(inst.transformRow2.xyz, objPos) + inst.transformRow2.w);
+    float3 prevPos = objPos;
+    if (inst.deformable != 0u)
+        prevPos += float3(v0.pad0, v0.pad1, v0.pad2.x) * w0
+                 + float3(v1.pad0, v1.pad1, v1.pad2.x) * w1
+                 + float3(v2.pad0, v2.pad1, v2.pad2.x) * w2;
+    // Evaluate the difference directly so static transforms give exactly zero.
+    float4 p = float4(objPos, 1);
+    float3 d = prevPos - objPos;
+    info.worldDelta = float3(
+        dot(inst.prevRow0 - inst.transformRow0, p) + dot(inst.prevRow0.xyz, d),
+        dot(inst.prevRow1 - inst.transformRow1, p) + dot(inst.prevRow1.xyz, d),
+        dot(inst.prevRow2 - inst.transformRow2, p) + dot(inst.prevRow2.xyz, d));
     info.normal    = normalize(transformDir(inst, objNormal));
     info.geoNormal = normalize(transformDir(inst,
         normalize(cross(v1.pos - v0.pos, v2.pos - v0.pos))));

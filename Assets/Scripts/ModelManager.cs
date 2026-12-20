@@ -225,6 +225,8 @@ public class ModelManager : MonoBehaviour
         public uint      blasID;
     }
     private readonly List<InstanceRecord> _instances = new();
+    private readonly List<int> _previousActiveInstances = new();
+    public int SceneRevision { get; private set; }
 
     private void Awake()
     {
@@ -1273,6 +1275,8 @@ public class ModelManager : MonoBehaviour
         };
 
         NativeBridge.UpdateScene(ref sceneUpdate);
+        _previousActiveInstances.Clear();
+        SceneRevision++;
         VptTrace.Line("PushToNative: VPT_UpdateScene returned (queued in native)");
 
         // 8. 骨骼动画：GPU 蒙皮静态数据注册（一次性，须在 UpdateScene 之后：
@@ -1361,6 +1365,7 @@ public class ModelManager : MonoBehaviour
 
         int stride = Marshal.SizeOf<NativeBridge.VPT_InstanceData>(); // 56B，与 native 布局一致
         int written = 0;
+        bool changed = false;
         for (int i = 0; i < _instances.Count; i++)
         {
             Transform t = _instances[i].transform;
@@ -1373,6 +1378,17 @@ public class ModelManager : MonoBehaviour
                 for (int col = 0; col < 4; col++)
                     _transformScratch[row * 4 + col] = m[row, col];
 
+            // TLAS compacts hidden instances. Never reuse an old slot as another object's history.
+            if (written == _previousActiveInstances.Count)
+            {
+                _previousActiveInstances.Add(i);
+                changed = true;
+            }
+            else if (_previousActiveInstances[written] != i)
+            {
+                _previousActiveInstances[written] = i;
+                changed = true;
+            }
             IntPtr dst = _instanceNativeBuffer + written * stride;
             Marshal.WriteInt32(dst, 0, (int)_instances[i].materialID);
             Marshal.WriteInt32(dst, 4, (int)_instances[i].blasID);
@@ -1380,6 +1396,12 @@ public class ModelManager : MonoBehaviour
             written++;
         }
 
+        if (_previousActiveInstances.Count > written)
+        {
+            _previousActiveInstances.RemoveRange(written, _previousActiveInstances.Count - written);
+            changed = true;
+        }
+        if (changed) SceneRevision++;
         if (written > 0)
             NativeBridge.VPT_UpdateInstances(_instanceNativeBuffer, written);
     }

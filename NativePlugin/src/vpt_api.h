@@ -149,6 +149,9 @@ extern "C" {
         int32_t renderW, int32_t renderH, int32_t outputW, int32_t outputH,
         int32_t qualityMode);
 
+    /// Init 后读取推荐、最小、最大输入尺寸，每组为宽高，顺序共六个 int32。不可用时全零。
+    UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_DLSS_GetOptimalSettings(int32_t* settings);
+
     /// 查询延迟创建的结果: 1=已就绪, 0=排队中/未创建, -1=创建失败
     UNITY_INTERFACE_EXPORT int32_t UNITY_INTERFACE_API VPT_DLSS_QueryStatus();
 

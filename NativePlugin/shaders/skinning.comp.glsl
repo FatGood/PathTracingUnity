@@ -27,7 +27,7 @@ struct VptVertex
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VertexBuffer  { VptVertex v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer OutVertexBuf { VptVertex v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer OutVertexBuf { VptVertex v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WeightBuffer { vec4  w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer JointIdxBuf  { ivec4 j[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer JointMatBuf { vec4  rows[]; };
@@ -92,6 +92,11 @@ void main()
         weightSum += jw;
     }
 
+    // Reuse padding in the 80-byte vertex. Zero-weight vertices stay fixed.
+    vec3 delta = weightSum > 0.0 ? outVerts.v[vi].pos - skinnedPos : vec3(0.0);
+    outVerts.v[vi].pad0 = delta.x;
+    outVerts.v[vi].pad1 = delta.y;
+    outVerts.v[vi].pad2 = vec2(delta.z, 0.0);
     if (weightSum > 0.0)
     {
         outVerts.v[vi].pos    = skinnedPos;
