@@ -40,6 +40,7 @@
 #define MAT_IS_VOLUME      32u   // bit5: 有厚度玻璃，走 Beer-Lambert 体积分支
 #define MAT_IS_THIN_WALLED 64u   // bit6: 零厚度薄壁（单面玻璃），保留原 double-tint 语义
 #define MAT_ALPHA_TEST     128u  // bit7: alpha clipping / 镂空
+#define MAT_SKIN           256u  // opaque skin, volume fields packed by ModelManager.PackSkin
 #define TEX_NONE           0xFFFFFFFFu
 
 #define LOBE_DIFFUSE_REFLECTION    0
@@ -104,7 +105,7 @@ struct CameraUBO
     float4             posFov;         // 128  xyz = camera position, w = fov
     float4             jitterNearFar;  // 144  xy = jitter, z = near plane, w = far plane
     int4               frameMaxDepth;  // 160  x = frameCount, y = maxDepth, z = envReady(1=HDR 已上传)
-    float4             ambientPad;     // 176  xyz = ambient color, w = pad
+    float4             ambientPad;     // 176  xyz = ambient color, w = skin mode bits as float
     uint               lightCount;     // 192
     uint               samplesPerPixel; // 196
     float              envIntensity;   // 200  HDR env intensity multiplier

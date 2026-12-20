@@ -22,6 +22,7 @@
 // ══════════════════════════════════════════════════════════════
 
 #include "pt_common.slang"
+#include "pt_skin.slang"
 
 // ══════════════════════════════════════════════════════════════
 //  G-buffer 写出（Y flip：RA 的 y=0 在顶部，Unity RenderTexture 是自底向上）
@@ -199,6 +200,17 @@ void rgenMain()
             float3 T              = hit.tangent.xyz;
             float  bitangentSign  = hit.tangent.w >= 0.0f ? 1.0f : -1.0f;
 
+            float3 skinNormal = N;
+            uint skinModes = (mat.flags & MAT_SKIN) != 0u ? uint(cam.ambientPad.w) : 0u;
+            if (mat.attenuationColor.w <= 0.0f) skinModes &= ~1u;
+            if (mat.attenuationDistance <= 0.0f) skinModes &= ~2u;
+            if (mat.thickness <= 0.0f) skinModes &= ~4u;
+            if (skinModes != 0u)
+            {
+                mat.metallic = 0.0f;
+                mat.transmission = 0.0f;
+            }
+
             // Normal map perturbation
             if ((mat.flags & MAT_HAS_NORMAL) != 0u && mat.normalTexID != TEX_NONE)
             {
@@ -254,6 +266,22 @@ void rgenMain()
             // 注入逐帧蒙特卡洛噪声使 RR 恢复强累积，消除亮区抖动。
             float pLight = (lightCount > 0u) ? (hasEnv ? 0.5f : 1.0f) : 0.0f;
             float pEnv   = (hasEnv) ? (lightCount > 0u ? 0.5f : 1.0f) : 0.0f;
+            // Full skin transport is primary-only. Secondary hits use the standard
+            // local diffuse/GGX path below. RR data above always belongs to P0.
+            if (depth == 0 && skinModes != 0u && frontFace)
+            {
+                float3 geo = dot(Ngeo, skinNormal) < 0.0f ? -Ngeo : Ngeo;
+                bool gloss;
+                if (!shadeSkin(mat, finalUV, hitPayload.instanceIndex, skinModes,
+                               P, skinNormal, geo, N, V, pEnv, depth + 1 < maxDepth,
+                               seed, radiance, throughput, rayOrigin, rayDir, prevBsdfPdf, gloss))
+                    break;
+                prevEnvProb = pEnv;
+                prevWasBsdf = true;
+                specPending = gloss;
+                specDir = rayDir;
+                continue;
+            }
             bool sampleLights = (pLight > 0.0f) && (rand(seed) < pLight);
 
             if (sampleLights && lightCount > 0u)

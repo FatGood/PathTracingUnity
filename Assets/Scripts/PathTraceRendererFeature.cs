@@ -53,6 +53,13 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     [Tooltip("每像素采样数（每帧每像素发射的独立光线路径数，1=单路径靠 DLSS RR 重建）")]
     [Range(1, 32)] public int samplesPerPixel = 1;
 
+    [Header("皮肤次表面散射（仅首跳，材质在 ModelManager 中登记）")]
+    public bool enableSkinSSS = true;
+    public bool enableBurley = true;
+    public bool enableSingleScattering = true;
+    public bool enableBoundaryTransmission = true;
+
+    [Header("环境光")]
     [Tooltip("环境光颜色（偏蓝天空）。双重用途：1) 光线未命中几何时返回的天空辐亮度；" +
              "2) NEE one-sample MIS 的常数环境辐亮度（无环境贴图时退化）。\n" +
              "RR 抖动修复：此值越大 → 环境分支帧间方差越大 → RR 累积越强；" +
@@ -599,7 +606,11 @@ public class PathTraceRenderPass : ScriptableRenderPass
                 _feature.ambientColor.g,
                 _feature.ambientColor.b
             },
-            pad = 0f,
+            // CameraData.pad → CameraUBO.ambientPad.w，数值传递三个功能位。
+            pad = !_feature.enableSkinSSS ? 0 :
+                  (_feature.enableBurley ? 1 : 0) |
+                  (_feature.enableSingleScattering ? 2 : 0) |
+                  (_feature.enableBoundaryTransmission ? 4 : 0),
             envIntensity = _feature.envIntensity,
             envRotation = _feature.envRotation * Mathf.Deg2Rad,
             // 体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写为实际上传数量）,

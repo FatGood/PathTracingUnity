@@ -2,7 +2,7 @@
 #  URPPT — 着色器构建（Ray Tracing Pipeline / Slang）
 #
 #  把 pt.slang 编译成 SPIR-V，再转成 C++ 内嵌头文件：
-#      shaders/pt.slang + pt_common.slang
+#      shaders/pt.slang + pt_common.slang + pt_skin.slang
 #        → shaders/pt.spv            (由 spv_to_header.ps1 读入)
 #        → src/pathtrace_spv.h       (g_PathTraceSpv[] / g_PathTraceSpv_size)
 #

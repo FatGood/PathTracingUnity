@@ -334,7 +334,7 @@ struct PathTraceCameraUBO
     float    posFov[4];          // 16B (xyz=position, w=fov)
     float    jitterNearFar[4];   // 16B (xy=jitter, z=near, w=far)
     int32_t  frameMaxDepth[4];   // 16B (x=frameCount, y=maxDepth)
-    float    ambientPad[4];      // 16B (xyz=ambientColor, w=pad)
+    float    ambientPad[4];      // 16B (xyz=ambientColor, w=skin modes)
     uint32_t lightCount;         // 4B
     uint32_t samplesPerPixel;    // 4B
     float    envIntensity;       // 4B (HDR env intensity multiplier)

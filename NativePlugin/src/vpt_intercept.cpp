@@ -108,6 +108,18 @@ static VkResult VKAPI_CALL InterceptedCreateDevice(
     AddIfMissingQuiet(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     AddIfMissingQuiet(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
     const bool hasRtPipeline = AddIfMissing(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+#if defined(VPT_DLSS_ENABLED)
+    // Standalone players may omit the NGX Vulkan extensions even when the
+    // editor enables them. Request only advertised extensions; keep PT optional
+    // with respect to NGX support on non-NVIDIA devices.
+    if (IsSupported(VK_NVX_BINARY_IMPORT_EXTENSION_NAME) &&
+        IsSupported(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME))
+    {
+        AddIfMissingQuiet(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
+        AddIfMissingQuiet(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
+        AddIfMissingQuiet(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+#endif
     (void)hasDeferred;  // 前两个扩展没有对应 feature 结构，仅扩展名即可
     if (extBdaRemoved)
         fprintf(stderr, "[VPT] Removed VK_EXT_buffer_device_address (Unity had it listed but "

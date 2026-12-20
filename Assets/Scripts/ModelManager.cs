@@ -125,6 +125,7 @@ public static class MaterialFlags
     public const uint MAT_IS_VOLUME      = 32u;  // bit5: 有厚度玻璃 → Beer-Lambert 体积分支
     public const uint MAT_IS_THIN_WALLED = 64u;  // bit6: 零厚度薄壁 → 保留原 double-tint 语义
     public const uint MAT_ALPHA_TEST     = 128u; // bit7: alpha clipping / 镂空（TLAS 实例不能 FORCE_OPAQUE）
+    public const uint MAT_SKIN           = 256u;
     public const uint TEX_NONE          = 0xFFFFFFFFu;
 }
 
@@ -138,6 +139,30 @@ public static class MaterialFlags
 /// </summary>
 public class ModelManager : MonoBehaviour
 {
+    [Serializable]
+    public class SkinMaterial
+    {
+        public Material material;
+        public bool enableBurley = true;
+        [Range(0, 1)] public float burleyWeight = 1f;
+        [Tooltip("RGB 扩散尺度，毫米。按 1 Unity 单位 = 1 米换算。")]
+        public Vector3 distanceMM = new Vector3(1.2f, 0.5f, 0.25f);
+        [Min(0.01f)] public float radiusScale = 1f;
+        public bool enableSingleScattering;
+        [Range(0, 1)] public float singleWeight = 0.5f;
+        [Range(-0.95f, 0.95f)] public float anisotropy = 0.7f;
+        public bool enableBoundaryTransmission;
+        [Range(0, 1)] public float boundaryWeight = 0.5f;
+        [Tooltip("体内平均自由程相对于 RGB 扩散尺度的倍率")]
+        [Min(0.01f)] public float transmissionScale = 1f;
+        [Tooltip("线性 RGBA，关闭 sRGB。R 扩散强度，G 单次散射，B 扩散半径，A 无散射透射。空图等同全白。")]
+        public Texture2D mask;
+    }
+
+    [Header("皮肤次表面散射（按材质注册）")]
+    [Tooltip("仅支持不透明、非镂空材质。按首个匹配项配置，重新进入 Play 后生效。")]
+    public List<SkinMaterial> skinMaterials = new List<SkinMaterial>();
+
     [Header("收集设置")]
     [Tooltip("只收集带此 Tag 的对象；留空(=Untagged)表示收集场景中所有 MeshFilter")]
     public string targetTag = "Untagged";
@@ -224,7 +249,7 @@ public class ModelManager : MonoBehaviour
     //     Texture2DArray），而 PT 的 compute shader 正在采样这 4 个数组；
     //   · 在飞帧还在读它们时释放 → GPU fault → nvlddmkm 153(TDR) → 编辑器卡死；
     //   · 实测：OnValidate → BuildScene 开始后 29ms 就发生 TDR（11 次重建里命中 1 次）。
-    // 现在体积玻璃参数只在 Start() 的首次 BuildScene 里打包，改完重新进 Play 生效。
+    // 体积玻璃和皮肤参数只在 Start() 的首次 BuildScene 里打包，改完重新进 Play 生效。
     // 如果以后确实需要"运行中重建"，必须用 NativeBridge.VPT_PausePT() 等
     // VPT_IsPaused()==1（GPU 已空闲）再做 GPU 资源操作，最后 VPT_ResumePT()。
 
@@ -618,17 +643,18 @@ public class ModelManager : MonoBehaviour
         {
             // 体积/薄壁材质计数：确认 volume 分支是否真的落到材质数据上
             //（体积材质=0 说明体积参数表没命中、thickness<=0 或总开关被关掉）
-            int volumeMatCount = 0, thinMatCount = 0;
+            int volumeMatCount = 0, thinMatCount = 0, skinMatCount = 0;
             foreach (PathMaterial m in Materials)
             {
                 if ((m.flags & MaterialFlags.MAT_IS_VOLUME) != 0u) volumeMatCount++;
                 else if ((m.flags & MaterialFlags.MAT_IS_THIN_WALLED) != 0u) thinMatCount++;
+                else if ((m.flags & MaterialFlags.MAT_SKIN) != 0u) skinMatCount++;
             }
 
             Debug.Log(
                 "[ModelManager] 构建完成：" +
                 $"BLAS={_blasRecords.Count}, 实例={collectedInstanceCount}, 材质={Materials.Length}, " +
-                $"体积材质={volumeMatCount}, 薄壁材质={thinMatCount}, " +
+                $"体积材质={volumeMatCount}, 薄壁材质={thinMatCount}, 皮肤材质={skinMatCount}, " +
                 $"蒙皮实例={skinnedInstanceCount}, " +
                 $"三角形={GlobalTriangles.Length}, 顶点={GlobalVertices.Length}");
 
@@ -913,7 +939,41 @@ public class ModelManager : MonoBehaviour
 
         pm.flags = flags;
 
+        if (skinMaterials != null)
+        {
+            foreach (var skin in skinMaterials)
+            {
+                if (skin == null || skin.material != mat) continue;
+                if ((flags & (MaterialFlags.MAT_IS_TRANSPARENT | MaterialFlags.MAT_ALPHA_TEST)) != 0)
+                    Debug.LogWarning($"[PT] 皮肤材质 {mat.name} 必须为不透明且关闭 Alpha Clip，已跳过。", mat);
+                else
+                    PackSkin(ref pm, skin, texMgr);
+                break;
+            }
+        }
         return pm;
+    }
+
+    // MAT_SKIN 与玻璃互斥，复用其参数槽，保持 C#/Vulkan/Slang 的 128 B 步长。
+    // 对应 NativePlugin/shaders/pt_skin.slang 的 sampleSkinSite。
+    private static void PackSkin(ref PathMaterial pm, SkinMaterial skin, TextureArrayManager textures)
+    {
+        float burley = skin.enableBurley ? Mathf.Clamp01(skin.burleyWeight) : 0f;
+        float single = skin.enableSingleScattering ? Mathf.Clamp01(skin.singleWeight) : 0f;
+        float boundary = skin.enableBoundaryTransmission ? Mathf.Clamp01(skin.boundaryWeight) : 0f;
+        if (burley + single + boundary <= 0f) return;
+
+        Vector3 d = Vector3.Max(Vector3.one * 0.01f, skin.distanceMM) *
+                    (0.001f * Mathf.Max(0.01f, skin.radiusScale));
+        pm.flags |= MaterialFlags.MAT_SKIN;
+        pm.attenuationColor = new Vector4(d.x, d.y, d.z, burley);
+        pm.attenuationDistance = single;
+        pm.thickness = boundary;
+        pm.diffuseTransmission = Mathf.Clamp(skin.anisotropy, -0.95f, 0.95f);
+        pm.ior = Mathf.Max(0.01f, skin.transmissionScale);
+        if (skin.mask != null && skin.mask.isDataSRGB)
+            Debug.LogWarning($"[PT] 请关闭皮肤遮罩 {skin.mask.name} 的 sRGB 导入选项。", skin.mask);
+        pm.volumeFlags = textures.RegisterMetallicSmoothness(skin.mask);
     }
 
     // ── mesh 几何追加 helper（静态/蒙皮两路共用）─────────
