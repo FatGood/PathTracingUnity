@@ -59,6 +59,13 @@ void sampleSkinDiffusion(inout SkinSite site, float3 d, uint instanceID, inout u
     // Uniform channel mixture; normalized Burley has exponential masses 1/4 and 3/4.
     float scale = d[uint(rand(seed) * 3.0f)] * (rand(seed) < 0.25f ? 1.0f : 3.0f);
     float r = -scale * log(1.0f - rand(seed));
+    // Rejection depends on r. Keep the RGB likelihood ratio even when
+    // the sample stays at P0, including the short and long radius tails.
+    float3 incoming = site.weight;
+    float3 radial = skinRadialPdf(r, d);
+    float pdf = skinMean(radial);
+    site.weight = incoming * (radial / max(pdf, 1e-20f));
+
     float reach = 12.0f * max(d.x, max(d.y, d.z));
     if (r < SKIN_EPS || r >= reach) return;
 
@@ -77,8 +84,8 @@ void sampleSkinDiffusion(inout SkinSite site, float3 d, uint instanceID, inout u
     float projection = dot(other.geo, site.n);
     float distance3D = length(other.p - site.p);
     if (projection < 0.5f || distance3D < SKIN_EPS || distance3D > 2.0f * r) return;
-    float pdf = skinMean(skinRadialPdf(r, d));
-    other.weight = site.weight * skinRadialPdf(distance3D, d) * r /
+    // Replace the fallback estimate; do not apply its ratio a second time.
+    other.weight = incoming * skinRadialPdf(distance3D, d) * r /
                    max(pdf * distance3D * projection, 1e-12f);
     site = other;
 }
