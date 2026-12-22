@@ -9,6 +9,8 @@ namespace URPPT.Rendering
     /// </summary>
     public struct FrameInputs
     {
+        internal PtGpuTiming.Recorder Timing;
+
         /// <summary>必填。DLSS 输出，或 DLSS 关闭/失败时的 PT 原图。</summary>
         public RenderTexture Color;
 

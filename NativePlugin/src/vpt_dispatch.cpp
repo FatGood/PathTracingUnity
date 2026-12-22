@@ -1528,28 +1528,26 @@ void VPTDispatch::RenderCallback(int eventID)
         return;
     }
 
-    // ── GPU 计时：T0（本帧开始），随后每个阶段结束各打一个点 ──
-    VPTGpuTimer::BeginFrame(cmd);
+    // T0 之后按实际录制的 GPU 工作写入区间终点。
+    VPTGpuTimer::BeginFrame(cmd, recState.currentFrameNumber, recState.safeFrameNumber);
 
     // ── 骨骼动画：GPU 蒙皮 dispatch（若有更新，须先于 refit/TLAS，蒙皮 compute 就地写统一顶点缓冲）──
     VPTTrace::Stage("dispatch:gpu-skinning");
     VPTScene::RecordGPUSkinningIfNeeded(cmd);
-    VPTGpuTimer::Mark(cmd);   // T1: 蒙皮结束
 
     // ── 骨骼动画：变形顶点上传 + BLAS refit（若有更新，需先于 TLAS 重建）──
     VPTTrace::Stage("dispatch:blas-refit");
     VPTScene::RecordBLASRefitIfNeeded(cmd);
-    VPTGpuTimer::Mark(cmd);   // T2: BLAS refit 结束
 
     // ── 动态场景：每帧 TLAS 重建（若本帧有实例更新，优先于 dispatch 录制）──
     VPTTrace::Stage("dispatch:tlas-update");
     const bool tlasResized = VPTScene::RecordTLASUpdateIfNeeded(cmd);
-    VPTGpuTimer::Mark(cmd);   // T3: TLAS 重建结束
 
     // 实例容量扩容会重建 TLAS 环形 buffer：descriptor set 里的旧句柄已失效，
     // 本帧不能 dispatch（下一帧 PrepareDispatch 会重新绑定）。
     if (tlasResized)
     {
+        VPTGpuTimer::Abort();
         fprintf(stderr, "[VPT] TLAS ring resized; path trace dispatch skipped this frame.\n");
         return;
     }
@@ -1623,12 +1621,11 @@ void VPTDispatch::RenderCallback(int eventID)
     VPTRt::CmdTraceRays()(cmd,
         &raygenRegion, &missRegion, &hitRegion, &callableRegion,
         (uint32_t)s_PendingWidth, (uint32_t)s_PendingHeight, 1u);
+    VPTGpuTimer::Mark(cmd, VPTGpuTimer::PtMain);
     VPTTrace::Stage("dispatch:trace-rays-recorded");
 
-    // ── Trace rays #2..4: froxel 体积雾 ──
-    // inject（3D extent）→ integrate（列前缀积分）→ resolve（输出分辨率）。
-    // 三趟共用 pipeline / 描述符集 / miss / hit region，只换 raygen 记录偏移。
-    // ⚠ 偏移量是 记录下标 × stride，不是 group 下标（见 vpt_rt.h）。
+    // froxel 体积雾：可选的逐列 march（内含前缀累计），随后按输出分辨率 resolve。
+    // 共用 pipeline 和描述符集，仅切换 SBT raygen 记录。
     if (s_PendingFogWidth > 0 && s_PendingFogHeight > 0)
     {
         // ★ fogRgen(resolve) 要读 PT 刚写出的 gbuffer0.w（首命中距离，用来截断段长）：
@@ -1669,6 +1666,7 @@ void VPTDispatch::RenderCallback(int eventID)
             VPTRt::CmdTraceRays()(cmd,
                 &marchRegion, &missRegion, &hitRegion, &callableRegion,
                 s_FogVolumeGridX, s_FogVolumeGridY, 1u);
+            VPTGpuTimer::Mark(cmd, VPTGpuTimer::FogMarch);
 
             // march 写的是**累计量**；resolve 只读 → 一次 WRITE→READ barrier。
             FogVolumeBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1709,7 +1707,7 @@ void VPTDispatch::RenderCallback(int eventID)
     for (int i = 0; i < kOutputViewCount; i++)
         s_OutputViews[i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    VPTGpuTimer::Mark(cmd);   // T4: 路径追踪 dispatch 结束
+    VPTGpuTimer::Mark(cmd, VPTGpuTimer::FogResolve);  // 包含出口布局转换
 }
 
 bool VPTDispatch::IsDispatchPending() { return s_DispatchPending; }

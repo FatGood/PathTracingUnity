@@ -7,6 +7,7 @@
 #include "vpt_internal.h"
 #include "vpt_types.h"
 #include "vpt_trace.h"
+#include "vpt_gpu_timer.h"
 #include "skinning_spv.h"
 
 #include <cstdio>
@@ -803,6 +804,8 @@ static void RecordTLASBuild(VkCommandBuffer cmd, VkDevice device, uint32_t ringI
     infoCopy.size      = (VkDeviceSize)instanceCount * sizeof(InstanceInfo);
     vkCmdCopyBuffer(cmd, s_InstanceInfoStaging.buffer, s_InstanceInfoDevice.buffer, 1, &infoCopy);
 
+    VPTGpuTimer::Mark(cmd, VPTGpuTimer::InstanceUpload);
+
     // Barrier B: host 写实例数组 + transfer 写 InstanceInfo → AS 构建/着色器读
     VkMemoryBarrier preBuild{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     preBuild.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -906,6 +909,7 @@ void VPTScene::RecordBLASRefitIfNeeded(VkCommandBuffer cmd)
         return;
     }
 
+    uint32_t rebuilds = 0;
     // ── BLAS 原地 refit（srcAS = dstAS，mode=UPDATE）──
     // 各 BLAS 独享 scratch，理论上无共享冲突；仍按参考项目在连续 refit 间
     // 插 AS→AS barrier，成本可忽略，规避驱动乱序执行隐患。
@@ -919,6 +923,7 @@ void VPTScene::RecordBLASRefitIfNeeded(VkCommandBuffer cmd)
                         && ++blas.refitCount >= s_DeformableRebuildInterval;
         if (fullRebuild)
         {
+            ++rebuilds;
             blas.refitCount = 0;
             if (!s_RebuildLogged)
             {
@@ -968,6 +973,7 @@ void VPTScene::RecordBLASRefitIfNeeded(VkCommandBuffer cmd)
         | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         0, 1, &postRefit, 0, nullptr, 0, nullptr);
 
+    VPTGpuTimer::MarkBlas(cmd, static_cast<uint32_t>(s_PendingSkinUpdates.size()) - rebuilds, rebuilds);
     // 消费完毕
     s_PendingSkinUpdates.clear();
     s_BlasRefitPending = false;
@@ -1392,6 +1398,7 @@ void VPTScene::RecordGPUSkinningIfNeeded(VkCommandBuffer cmd)
         | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         0, 1, &skinBarrier, 0, nullptr, 0, nullptr);
 
+    VPTGpuTimer::Mark(cmd, VPTGpuTimer::Skin);
     // 消费：轮转关节矩阵槽位（在飞历史帧仍在读旧槽）；
     // s_PendingSkinUpdates 保留给紧随其后的 RecordBLASRefitIfNeeded 做 refit
     s_JointRing  = (s_JointRing + 1) % kTLASRingSize;
@@ -1825,6 +1832,7 @@ bool VPTScene::RecordTLASUpdateIfNeeded(VkCommandBuffer cmd)
         return false;
 
     RecordTLASBuild(cmd, s_Device, s_CurrentRing, s_PendingCount);
+    if (s_PendingCount) VPTGpuTimer::Mark(cmd, VPTGpuTimer::Tlas);
     s_TLASPending = false;
     return false;
 }

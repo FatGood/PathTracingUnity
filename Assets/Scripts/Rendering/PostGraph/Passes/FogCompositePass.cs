@@ -59,6 +59,7 @@ namespace URPPT.Rendering
             ctx.cmd.SetGlobalFloat(IdDebugMode, ctx.inputs.FogDebugMode);
             ctx.cmd.SetGlobalFloat(IdFogValid, ctx.inputs.FogValid ? 1f : 0f);
             ctx.cmd.Blit(src, dst, _material, 0);
+            ctx.inputs.Timing.Mark(ctx.cmd, NativeBridge.GpuEvent.FogComposite);
         }
     }
 }

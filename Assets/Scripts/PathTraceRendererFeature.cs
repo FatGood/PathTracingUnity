@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
@@ -143,11 +142,10 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
     public PostGraphSettings postGraphSettings;
 
     [Header("GPU 计时（调试）")]
-    [Tooltip("每帧读取 native 侧 vkCmdWriteTimestamp 的分段耗时，并按间隔把平均占比打印到 Console。\n" +
-             "分段：蒙皮 / BLAS refit / TLAS / 路径追踪 / MotionVector / DLSS-RR。")]
+    [Tooltip("启用 Vulkan 时间戳并输出场景更新、光追、RR 和后置段的平均值、P95、最大值及占比。关闭时不写时间戳。")]
     public bool logGpuTiming = true;
 
-    [Tooltip("每隔多少帧汇总打印一次 GPU 分段平均耗时")]
+    [Tooltip("每个相机累计多少个有效 GPU 样本后汇总一次")]
     [Range(10, 300)] public int gpuTimingLogInterval = 60;
 
     // Fallback only when NGX cannot report optimal dimensions.
@@ -217,6 +215,7 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
         // 后处理栈会直接 blit 到屏幕并跳过 FinalBlitPass，本 pass 的 Blit 落在离屏
         // _CameraColorAttachment 上，永远不会上屏（Game 视图只见光栅）。挂在 600 上：
         // 后处理(550)写入交换缓冲 → 本 pass blit PT 结果 → FinalBlit(1000+1) 呈现上屏。
+        _pass?.ClearGpuTiming();
         _pass = new PathTraceRenderPass(this)
         {
             renderPassEvent = RenderPassEvent.AfterRenderingPostProcessing
@@ -399,18 +398,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
     private bool _hasPrev;         // 上一帧是否实际提交了 RR
     private bool _warnedNoMotionVector;  // motionVectorShader 缺失只告警一次
 
-    // ── GPU 分段计时（native vkCmdWriteTimestamp → 每帧轮询，约 2 帧延迟） ──
-    private const int GpuStageCount = 7;
-    private static readonly string[] GpuStageNames =
-    {
-        "蒙皮", "BLAS refit", "TLAS", "路径追踪", "MotionVector", "DLSS-RR", "合计"
-    };
-    private readonly float[] _gpuMs = new float[GpuStageCount];
-    private readonly double[] _gpuSum = new double[GpuStageCount];
-    private int _gpuSamples;
-    private int _gpuEmptyFrames;
-    private bool _gpuTimingWarned;
-    private GCHandle _gpuPinned;
+    private readonly PtGpuTiming _timing = new PtGpuTiming();
+    internal void ClearGpuTiming() => _timing.Clear();
 
     /// <summary>当前 URP renderer 引用，由 feature 在 AddRenderPasses 中注入。</summary>
     public ScriptableRenderer Renderer { get; set; }
@@ -645,7 +634,10 @@ public class PathTraceRenderPass : ScriptableRenderPass
             texArr != null ? texArr.EmissiveArray : System.IntPtr.Zero,
             w, h, _fogRT.width, _fogRT.height, ref camData,
             lightCount, Mathf.Max(1, _feature.samplesPerPixel));
-        cmd.IssuePluginEvent(callbackPtr, NativeBridge.EventPathTrace);
+        // F8 的临时 Blit/回读属于诊断帧，不计入稳态后处理。
+        bool dumpFog = _fogRT != null && (s_FogDumpRequested || Input.GetKeyDown(KeyCode.F8));
+        var timing = _timing.Begin(_feature, camera, w, h, useDlssOutput, (int)camData.pad & 7, dumpFog);
+        timing.Dispatch(cmd, callbackPtr, NativeBridge.EventPathTrace);
 
         // ═══ 阶段 1.5：MotionVector + 线性深度（DLSS RR 专用） ═══
         // 读当前帧 GBufferPosDepth + PrevViewProj，输出运动矢量 + 视空间线性深度
@@ -695,21 +687,26 @@ public class PathTraceRenderPass : ScriptableRenderPass
                 w, h, camera.pixelWidth, camera.pixelHeight,
                 jitter.x, _feature.legacyJitterY ? -jitter.y : jitter.y, reset ? 1 : 0,
                 viewMat, projMat);
-            cmd.IssuePluginEvent(dlssPtr, NativeBridge.EventDlss);
+            timing.Dispatch(cmd, dlssPtr, NativeBridge.EventDlss);
         }
 
         // ══════════════════════════════════════════════════════════════
-        //  阶段 3：后置段（v1: Tonemap）或直接上屏
+        //  阶段 3：后置段（雾合成、Bloom、Tonemap）或直接上屏
         // ══════════════════════════════════════════════════════════════
         // 雾图数值回读（S2+ 验收用）：按 F8 或 Editor 菜单 "URPPT/雾/回读雾图" 触发，单帧一次。
-        if (_fogRT != null && (s_FogDumpRequested || Input.GetKeyDown(KeyCode.F8)))
+        if (dumpFog)
         {
             s_FogDumpRequested = false;
             RecordFogDump(cmd);
         }
 
-        Present(cmd, context, camera, colorTarget,
-                useDlssOutput ? _dlssOutputRT : _outputRT, jitter);
+        RenderTexture presentSource = useDlssOutput ? _dlssOutputRT : _outputRT;
+        if (presentSource != null)
+        {
+            Present(cmd, context, camera, colorTarget, presentSource, jitter, timing);
+            // PostGraph 与直接 Blit 两条路径共用同一终点。
+            timing.Mark(cmd, NativeBridge.GpuEvent.Present);
+        }
 
         VptTrace.Stage("Execute:ExecuteCommandBuffer");
         context.ExecuteCommandBuffer(cmd);
@@ -718,9 +715,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         // 回读必须在命令提交之后（否则读到的是上一帧的雾图）
         ReadFogDumpIfReady();
 
-        // ── GPU 分段计时：轮询 native 侧结果（结果比当前帧晚 1~2 帧）──
-        if (_feature.logGpuTiming)
-            SampleGpuTiming();
+        _timing.Poll();
 
         // ── 更新上一帧矩阵 ──
         _prevView = curView;
@@ -888,55 +883,6 @@ public class PathTraceRenderPass : ScriptableRenderPass
         }
     }
 
-    /// <summary>
-    /// 轮询 native 的 GPU 分段耗时（vkCmdWriteTimestamp），累计后按间隔打印平均值与占比。
-    /// native 侧用 availability 位非阻塞读取，结果比当前帧晚 1~2 帧。
-    /// </summary>
-    private void SampleGpuTiming()
-    {
-        if (!_gpuPinned.IsAllocated)
-            _gpuPinned = GCHandle.Alloc(_gpuMs, GCHandleType.Pinned);
-
-        if (NativeBridge.VPT_GpuTimer_GetStats(_gpuPinned.AddrOfPinnedObject(),
-                                               GpuStageCount, out _) == 0)
-        {
-            // 连续多帧拿不到：多半是 native 侧不支持 timestamp（或旧 DLL 没重编）
-            if (!_gpuTimingWarned && ++_gpuEmptyFrames > 180)
-            {
-                _gpuTimingWarned = true;
-                Debug.LogWarning("[PT-GPU] 180 帧内没有收到 native 的 GPU 计时数据：" +
-                                 "确认已重新编译并替换 VulkanPathTracePlugin.dll，且 GPU/驱动支持 timestamp query。");
-            }
-            return;   // GPU 还没跑完，下一帧再取
-        }
-
-        _gpuEmptyFrames = 0;
-
-        for (int i = 0; i < GpuStageCount; i++)
-            _gpuSum[i] += _gpuMs[i];
-
-        if (++_gpuSamples < Mathf.Max(1, _feature.gpuTimingLogInterval))
-            return;
-
-        double total = _gpuSum[(int)NativeBridge.GpuStage.Total] / _gpuSamples;
-        var sb = new System.Text.StringBuilder(192);
-        sb.Append("[PT-GPU] ").Append(_gpuSamples).Append(" 帧平均 ")
-          .Append(total.ToString("F2")).Append(" ms | ");
-        for (int i = 0; i < GpuStageCount - 1; i++)
-        {
-            double ms = _gpuSum[i] / _gpuSamples;
-            double pct = total > 0.0001 ? ms / total * 100.0 : 0.0;
-            sb.Append(GpuStageNames[i]).Append(' ').Append(ms.ToString("F2")).Append("ms (")
-              .Append(pct.ToString("F0")).Append("%) | ");
-        }
-        sb.Append(GpuStageNames[GpuStageCount - 1]).Append(' ')
-          .Append(total.ToString("F2")).Append(" ms");
-        Debug.Log(sb.ToString());
-
-        Array.Clear(_gpuSum, 0, _gpuSum.Length);
-        _gpuSamples = 0;
-    }
-
     /// <summary>将 Unity Matrix4x4 转换为行主序 float[16]</summary>
     private static float[] MatrixToFloat16(Matrix4x4 m)
     {
@@ -955,11 +901,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
     /// 把前置段的结果交给后置段；图不可用/关闭时退回旧的直接 Blit。
     /// </summary>
     private void Present(CommandBuffer cmd, ScriptableRenderContext context, Camera camera,
-                         RTHandle colorTarget, RenderTexture source, Vector2 jitter)
+                         RTHandle colorTarget, RenderTexture source, Vector2 jitter, PtGpuTiming.Recorder timing)
     {
-        if (source == null)
-            return;
-
         if (!PostGraphConfig.Enabled)
         {
             VptTrace.Stage("Execute:BlitDirect");
@@ -977,6 +920,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
         var inputs = new FrameInputs
         {
+            Timing = timing,
             Color = source,
             Depth = null,                 // 将来 native 出深度时填
             Fog = _fogRT,                 // 体积雾合成层（输出分辨率，rgb=S, a=T）
@@ -1100,8 +1044,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         DestroyPostMaterial(ref _postGraphMaterials.Bloom);
         DestroyPostMaterial(ref _postGraphMaterials.FogComposite);
 
-        if (_gpuPinned.IsAllocated)
-            _gpuPinned.Free();
+        _timing.Clear();
 
         ReleaseRTs();
     }

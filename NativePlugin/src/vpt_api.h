@@ -4,6 +4,17 @@
 #include "vpt_types.h"
 #include <cstdint>
 
+// 与 NativeBridge.GpuTimingInfo 保持 4 字节字段布局一致。
+struct VPT_GpuTimingInfo
+{
+    uint32_t token;        // 由提交方指定的统计窗口，最低位为预期 RR
+    uint32_t frameId;      // 录制序号
+    uint32_t validMask;    // bit i = 第 i 段实际执行
+    uint32_t blasUpdates;
+    uint32_t blasRebuilds;
+    uint32_t totalDropped; // 本次插件会话累计丢样（所有相机）
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -96,10 +107,14 @@ extern "C" {
 
     // ── GPU 分段计时（vkCmdWriteTimestamp，调试用） ──────
 
-    /// 取回最近一帧完成的 GPU 分段耗时（毫秒）。
-    /// outMs 长度至少 7，索引：0 skin / 1 refit / 2 tlas / 3 pathtrace /
-    ///                          4 motion / 5 dlss / 6 total
-    /// 返回 1 = 有新数据（本帧取走），0 = 暂无（GPU 还没跑完，1~2 帧后才有）
+    /// 供 IssuePluginEventAndData 使用。data 仅携带 token 数值，0 表示本次不采样。
+    UNITY_INTERFACE_EXPORT void* UNITY_INTERFACE_API VPT_GpuTimer_GetCallback();
+
+    /// 非阻塞取出一个完整样本。13 个区间按 VPTGpuTimer::Stage 排列，单位 ms。
+    UNITY_INTERFACE_EXPORT int32_t UNITY_INTERFACE_API
+    VPT_GpuTimer_GetStatsV2(float* outMs, int32_t maxCount, VPT_GpuTimingInfo* outInfo);
+
+    /// 兼容旧版 7 项前置段统计（含雾，不含后处理）。
     UNITY_INTERFACE_EXPORT int32_t UNITY_INTERFACE_API
     VPT_GpuTimer_GetStats(float* outMs, int32_t maxCount, uint32_t* outFrameId);
 

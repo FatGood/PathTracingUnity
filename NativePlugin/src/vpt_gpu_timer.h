@@ -1,68 +1,64 @@
 #pragma once
-//
-// vpt_gpu_timer.h — GPU 分段计时（vkCmdWriteTimestamp）
-//
-// 背景：路径追踪的成本几乎全在 GPU 上，Unity Profiler 只能看到 CPU 侧提交，
-//       所以这里直接在每个阶段前后写 timestamp，量 GPU 时间。
-//
-// 一帧拆成 7 段（索引与 C# NativeBridge.GpuStage 一一对应）：
-//   0 skin       开始 → GPU 蒙皮 dispatch
-//   1 refit      蒙皮 → BLAS refit
-//   2 tlas       refit → TLAS 重建
-//   3 pathtrace  TLAS → 路径追踪 dispatch 结束
-//   4 motion     PT 结束 → DLSS 回调开始（覆盖 C# 侧 MotionVector compute）
-//   5 dlss       DLSS 回调内：Evaluate 前后
-//   6 total      开始 → 最后一个标记
-//
-// 打点位置：
-//   VPTDispatch::RenderCallback  → BeginFrame + Mark x4
-//   VPT_DLSS_RenderCallback      → Mark x2
-//
-// 读回是异步的：GPU 结果要 1~2 帧后才可用，Poll() 用 availability 位轮询，
-// 不会阻塞（不能用 VK_QUERY_RESULT_WAIT_BIT，那会把 CPU 卡住，反而污染测量）。
-//
 
+#include "vpt_api.h"
 #include <vulkan/vulkan.h>
-
-#include <cstdint>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace VPTGpuTimer
 {
-enum Stage : int32_t
+// 阶段名表示区间终点。只写实际执行的区间，不能用 query 下标推断阶段。
+enum Stage : uint32_t
 {
-    STAGE_SKIN = 0,
-    STAGE_REFIT,
-    STAGE_TLAS,
-    STAGE_PATHTRACE,
-    STAGE_MOTION,
-    STAGE_DLSS,
-    STAGE_TOTAL,
-    STAGE_COUNT
+    Skin, Blas, InstanceUpload, Tlas,
+    PtMain, FogMarch, FogResolve,
+    Guides, Dlss,
+    FogComposite, Bloom, Tonemap, Present,
+    Count
 };
 
-inline constexpr uint32_t kBlocks = 4;   // 环形块，避免和飞行中的帧抢同一个 query
-inline constexpr uint32_t kMarks  = 8;   // 每帧最多 8 个标记（T0..T6 + 余量）
-inline constexpr uint32_t kPoolSize = kBlocks * kMarks;
+constexpr uint32_t kBlocks = 8;
+constexpr uint32_t kMarks = 16;  // 起点 + 最多 13 个阶段终点
+constexpr uint32_t kPoolSize = kBlocks * kMarks;
+constexpr uint32_t kLegacy = UINT32_MAX;
+static_assert(Count + 1 <= kMarks && Count <= 32);
+static_assert(sizeof(VPT_GpuTimingInfo) == 24);
+
+struct Sample
+{
+    VPT_GpuTimingInfo info{};
+    float ms[Count]{};
+};
+
+struct Block
+{
+    uint64_t frame = 0;          // Unity Vulkan 资源生命周期序号
+    uint32_t count = 0;          // 包含起点
+    Stage ends[kMarks]{};
+    bool complete = false;
+    Sample sample{};
+};
 
 struct State
 {
-    VkDevice    device   = VK_NULL_HANDLE;
-    VkQueryPool pool     = VK_NULL_HANDLE;
-    float       tickToMs = 0.0f;         // timestampPeriod(ns) → ms
-    bool        enabled  = false;
-    bool        frameOpen = false;       // BeginFrame 之后、本帧标记还没写完
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    double tickToMs = 0;
+    uint64_t tickMask = 0;
+    std::atomic<bool> enabled{false};
 
-    uint32_t block = 0;
-    uint32_t slot  = 0;
-    uint32_t markCount[kBlocks] = {};
+    // 仅渲染线程维护在途查询。被中止的块也必须等 GPU 用完。
+    Block blocks[kBlocks]{};
+    uint32_t head = 0, used = 0;
+    Block* active = nullptr;
+    uint32_t token = 0, sequence = 0, dropped = 0;
 
-    // 最近一次成功读回的结果
-    bool     hasNew     = false;
-    uint32_t frameId    = 0;
-    int32_t  stageCount = 0;
-    float    ms[STAGE_COUNT] = {};
+    // 渲染线程发布，C# 主线程消费。GPU 查询期间不持锁。
+    std::mutex mutex;
+    Sample ready[kBlocks]{};
+    uint32_t read = 0, size = 0;
 };
 
 inline State& S()
@@ -71,12 +67,11 @@ inline State& S()
     return s;
 }
 
-// ── 初始化 ────────────────────────────────────────────────
 inline bool Init(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex)
 {
     State& s = S();
     if (s.pool != VK_NULL_HANDLE)
-        return s.enabled;
+        return true;
     if (device == VK_NULL_HANDLE || physicalDevice == VK_NULL_HANDLE)
         return false;
 
@@ -116,137 +111,216 @@ inline bool Init(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t queu
     }
 
     s.device     = device;
-    s.tickToMs   = props.limits.timestampPeriod / 1000000.0f;
-    s.block      = 0;
-    s.slot       = 0;
-    s.frameOpen  = false;
+    s.tickToMs   = props.limits.timestampPeriod / 1000000.0;
+    s.tickMask   = UINT64_MAX >> (64 - validBits);
     s.enabled    = true;
-    memset(s.markCount, 0, sizeof(s.markCount));
-    fprintf(stderr, "[VPT-GPU] GPU 计时已启用（timestampPeriod = %.3f ns）\n",
-            props.limits.timestampPeriod);
+    fprintf(stderr, "[VPT-GPU] timestampPeriod = %.3f ns, %u blocks x %u timestamps\n",
+            props.limits.timestampPeriod, kBlocks, kMarks);
     return true;
 }
 
 inline void Shutdown()
 {
     State& s = S();
-    if (s.pool != VK_NULL_HANDLE && s.device != VK_NULL_HANDLE)
+    s.enabled = false;
+    if (s.pool && s.device)
         vkDestroyQueryPool(s.device, s.pool, nullptr);
-    s.pool      = VK_NULL_HANDLE;
-    s.device    = VK_NULL_HANDLE;
-    s.enabled   = false;
-    s.frameOpen = false;
-    s.hasNew    = false;
-    memset(s.markCount, 0, sizeof(s.markCount));
+    s.pool = VK_NULL_HANDLE;
+    s.device = VK_NULL_HANDLE;
+    s.active = nullptr;
+    s.head = s.used = s.token = s.sequence = s.dropped = 0;
+    std::lock_guard<std::mutex> guard(s.mutex);
+    s.read = s.size = 0;
 }
 
-inline void SetEnabled(bool on)
+inline void SetEnabled(bool on) { S().enabled = on; }
+
+inline void Abort()
 {
     State& s = S();
-    if (s.pool == VK_NULL_HANDLE) return;   // 不支持就忽略
-    s.enabled   = on;
-    s.frameOpen = false;
-    s.hasNew    = false;
-    memset(s.markCount, 0, sizeof(s.markCount));
-}
-
-// ── 内部：写一个 timestamp ────────────────────────────────
-inline void Write(VkCommandBuffer cmd)
-{
-    State& s = S();
-    if (s.slot >= kMarks) return;
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        s.pool, s.block * kMarks + s.slot);
-    s.slot++;
-    s.markCount[s.block] = s.slot;
-}
-
-// ── 取回已完成块的结果（非阻塞）───────────────────────────
-inline void Poll()
-{
-    State& s = S();
-    if (!s.enabled) return;
-
-    for (uint32_t b = 0; b < kBlocks; ++b)
+    if (s.active)
     {
-        if (b == s.block) continue;            // 正在写的块跳过
-        const uint32_t count = s.markCount[b];
-        if (count < 2) continue;
-
-        const uint32_t stride = sizeof(uint64_t) * 2;   // 64bit 值 + 32bit availability
-        uint64_t data[kMarks * 2] = {};
-        VkResult r = vkGetQueryPoolResults(
-            s.device, s.pool, b * kMarks, count,
-            (size_t)count * stride, data, stride,
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if (r != VK_SUCCESS)
-            continue;                          // VK_NOT_READY：下一帧再试
-
-        bool ready = true;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            if ((uint32_t)(data[i * 2 + 1] & 0xFFFFFFFFu) == 0u) { ready = false; break; }
-        }
-        if (!ready) continue;
-
-        uint64_t t[kMarks] = {};
-        for (uint32_t i = 0; i < count; ++i)
-            t[i] = data[i * 2];
-
-        float ms[STAGE_COUNT] = {};
-        // t0..t6: 开始 / skin / refit / tlas / pt / dlss_in / dlss_out
-        if (count >= 2) ms[STAGE_SKIN]      = (float)(t[1] - t[0]) * s.tickToMs;
-        if (count >= 3) ms[STAGE_REFIT]     = (float)(t[2] - t[1]) * s.tickToMs;
-        if (count >= 4) ms[STAGE_TLAS]      = (float)(t[3] - t[2]) * s.tickToMs;
-        if (count >= 5) ms[STAGE_PATHTRACE] = (float)(t[4] - t[3]) * s.tickToMs;
-        if (count >= 6) ms[STAGE_MOTION]    = (float)(t[5] - t[4]) * s.tickToMs;
-        if (count >= 7) ms[STAGE_DLSS]      = (float)(t[6] - t[5]) * s.tickToMs;
-        ms[STAGE_TOTAL] = (float)(t[count - 1] - t[0]) * s.tickToMs;
-
-        memcpy(s.ms, ms, sizeof(ms));
-        s.stageCount = STAGE_COUNT;
-        s.frameId++;
-        s.hasNew = true;
-        s.markCount[b] = 0;                    // 读完即释放该块
+        ++s.dropped;
+        s.active = nullptr;
     }
 }
 
-// ── 每帧开始：换块 + 清 query + 打 T0 ─────────────────────
-inline void BeginFrame(VkCommandBuffer cmd)
+inline bool Has(const Block& b, Stage stage)
 {
-    State& s = S();
-    if (!s.enabled || cmd == VK_NULL_HANDLE) return;
-
-    Poll();                                    // 顺手回收 2 帧前的结果
-
-    s.block = (s.block + 1) % kBlocks;
-    s.slot  = 0;
-    s.markCount[s.block] = 0;
-    s.frameOpen = true;
-
-    vkCmdResetQueryPool(cmd, s.pool, s.block * kMarks, kMarks);
-    Write(cmd);                                // T0
+    return (b.sample.info.validMask & (1u << stage)) != 0;
 }
 
-// ── 阶段结束：依次打点（skin / refit / tlas / pt / dlss_in / dlss_out）──
-inline void Mark(VkCommandBuffer cmd)
+// 每次 PT 事件都先断开上一帧，包括暂停、场景重建等在 T0 之前返回的路径。
+// 旧版 C# 没有 Present 事件，在下一个 PT 事件到来时收尾。
+inline void StartSubmission(uint32_t token)
 {
     State& s = S();
-    if (!s.enabled || !s.frameOpen || cmd == VK_NULL_HANDLE) return;
-    Write(cmd);
+    if (s.active && s.token == kLegacy && Has(*s.active, FogResolve)
+        && Has(*s.active, Guides) == Has(*s.active, Dlss))
+    {
+        s.active->complete = true;
+        s.active = nullptr;
+    }
+    Abort();
+    s.token = s.enabled ? token : 0;
 }
 
-// ── 取结果（供 C# 轮询）──────────────────────────────────
+inline void Publish(Sample& sample)
+{
+    State& s = S();
+    std::lock_guard<std::mutex> guard(s.mutex);
+    if (s.size == kBlocks)
+    {
+        s.read = (s.read + 1) % kBlocks;
+        --s.size;
+        ++s.dropped;
+    }
+    // 查询池与输出队列为所有相机共享，累计值不归因给恰好下一个完成的相机。
+    sample.info.totalDropped = s.dropped;
+    s.ready[(s.read + s.size) % kBlocks] = sample;
+    ++s.size;
+}
+
+inline void Poll(uint64_t safeFrame)
+{
+    State& s = S();
+    while (s.used)
+    {
+        Block& b = s.blocks[s.head];
+        // availability 本身不能区分上轮旧值和本轮尚未执行的 Reset。
+        if (b.frame > safeFrame || &b == s.active) break;
+        if (b.complete)
+        {
+            uint64_t ticks[kMarks]{};
+            VkResult r = vkGetQueryPoolResults(s.device, s.pool, s.head * kMarks, b.count,
+                sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (r == VK_NOT_READY) break;   // 不使用 WAIT_BIT
+            if (r == VK_SUCCESS)
+            {
+                for (uint32_t i = 1; i < b.count; ++i)
+                {
+                    uint64_t delta = (ticks[i] - ticks[i - 1]) & s.tickMask;
+                    b.sample.ms[b.ends[i]] = static_cast<float>(delta * s.tickToMs);
+                }
+                Publish(b.sample);
+            }
+            else ++s.dropped;
+        }
+        s.head = (s.head + 1) % kBlocks;
+        --s.used;
+    }
+}
+
+inline void BeginFrame(VkCommandBuffer cmd, uint64_t frame, uint64_t safeFrame)
+{
+    State& s = S();
+    if (!s.token || !s.pool || !cmd) return;
+    Poll(safeFrame);
+    if (s.used == kBlocks)
+    {
+        ++s.dropped;
+        return;
+    }
+    const uint32_t index = (s.head + s.used) % kBlocks;
+    ++s.used;
+    Block& b = s.blocks[index];
+    b = {};
+    b.frame = frame;
+    b.sample.info.token = s.token;
+    b.sample.info.frameId = ++s.sequence;
+    s.active = &b;
+    vkCmdResetQueryPool(cmd, s.pool, index * kMarks, kMarks);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool, index * kMarks);
+    b.count = 1;
+}
+
+inline bool MatchSubmission(uint32_t token)
+{
+    if (!S().active) return false;
+    if (S().token == token) return true;
+    Abort();
+    return false;
+}
+
+inline bool ActiveFor(uint64_t frame)
+{
+    Block* b = S().active;
+    if (!b) return false;
+    if (b->frame == frame) return true;
+    Abort();
+    return false;
+}
+
+inline void Mark(VkCommandBuffer cmd, Stage stage)
+{
+    State& s = S();
+    Block* b = s.active;
+    if (!b) return;
+    if (!cmd || stage >= Count || b->count >= kMarks
+        || (b->count > 1 && stage <= b->ends[b->count - 1]))
+    {
+        Abort();
+        return;
+    }
+    const uint32_t base = static_cast<uint32_t>(b - s.blocks) * kMarks;
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, s.pool, base + b->count);
+    b->ends[b->count++] = stage;
+    b->sample.info.validMask |= 1u << stage;
+
+    if (stage == Present)
+    {
+        const bool rr = (s.token & 1u) != 0;
+        if (!Has(*b, PtMain) || !Has(*b, FogResolve)
+            || Has(*b, Guides) != rr || Has(*b, Dlss) != rr)
+        {
+            Abort();
+            return;
+        }
+        b->complete = true;
+        s.active = nullptr;
+    }
+}
+
+inline void MarkBlas(VkCommandBuffer cmd, uint32_t updates, uint32_t rebuilds)
+{
+    if (Block* b = S().active)
+    {
+        b->sample.info.blasUpdates = updates;
+        b->sample.info.blasRebuilds = rebuilds;
+        Mark(cmd, Blas);
+    }
+}
+
+inline bool Pop(Sample& sample)
+{
+    State& s = S();
+    std::lock_guard<std::mutex> guard(s.mutex);
+    if (!s.size) return false;
+    sample = s.ready[s.read];
+    s.read = (s.read + 1) % kBlocks;
+    --s.size;
+    return true;
+}
+
+inline bool GetStatsV2(float* outMs, int32_t maxCount, VPT_GpuTimingInfo* info)
+{
+    Sample sample;
+    if (!outMs || !info || maxCount < static_cast<int32_t>(Count) || !Pop(sample)) return false;
+    memcpy(outMs, sample.ms, sizeof(sample.ms));
+    *info = sample.info;
+    return true;
+}
+
 inline bool GetStats(float* outMs, int32_t maxCount, uint32_t* outFrameId)
 {
-    State& s = S();
-    if (!s.hasNew || outMs == nullptr) return false;
-
-    const int32_t n = (maxCount < STAGE_COUNT) ? maxCount : (int32_t)STAGE_COUNT;
-    for (int32_t i = 0; i < n; ++i)
-        outMs[i] = s.ms[i];
-    if (outFrameId) *outFrameId = s.frameId;
-    s.hasNew = false;
+    Sample sample;
+    if (!outMs || maxCount <= 0 || !Pop(sample)) return false;
+    const float* m = sample.ms;
+    float ms[] = {m[Skin], m[Blas], m[InstanceUpload] + m[Tlas],
+                  m[PtMain] + m[FogMarch] + m[FogResolve], m[Guides], m[Dlss], 0};
+    for (int i = 0; i < 6; ++i) ms[6] += ms[i];
+    for (int i = 0; i < 7 && i < maxCount; ++i) outMs[i] = ms[i];
+    if (outFrameId) *outFrameId = sample.info.frameId;
     return true;
 }
 

@@ -42,6 +42,7 @@ namespace URPPT.Rendering
             _material.SetFloat("_Exposure", _settings.tonemapExposure);
             _material.SetInt("_Mode", _settings.tonemapMode);
             ctx.cmd.Blit(src, dst, _material, 0);
+            ctx.inputs.Timing.Mark(ctx.cmd, NativeBridge.GpuEvent.Tonemap);
         }
     }
 }

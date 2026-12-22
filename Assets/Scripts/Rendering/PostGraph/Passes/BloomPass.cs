@@ -135,6 +135,7 @@ namespace URPPT.Rendering
             SetSourceTexel(ctx, src);
             ctx.cmd.SetGlobalTexture(IdBloomTex, mip0);
             ctx.cmd.Blit(src, dst, _material, PassComposite);
+            ctx.inputs.Timing.Mark(ctx.cmd, NativeBridge.GpuEvent.Bloom);
         }
 
         static void SetSourceTexel(PostPassContext ctx, RenderTexture rt)

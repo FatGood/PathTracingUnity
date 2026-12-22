@@ -15,6 +15,10 @@
 
 #include <cstdio>
 
+// 与 NativeBridge.GpuEvent 对齐。后置事件只写时间戳，不推进 PT 帧号。
+static constexpr int kPostFirst = 3;
+static constexpr int kPostLast = kPostFirst + VPTGpuTimer::Present - VPTGpuTimer::FogComposite;
+
 // ── VPT_Initialize ────────────────────────────────────────
 extern "C" UNITY_INTERFACE_EXPORT int32_t UNITY_INTERFACE_API
 VPT_Initialize()
@@ -129,7 +133,11 @@ VPT_Initialize()
         VPTTrace::Line("VPT_Initialize: ConfigureEvent(DLSS) ...");
         // DLSS event uses the same config
         vulkan->ConfigureEvent(EVENT_DLSS, &eventCfg);
-        fprintf(stderr, "[VPT] ConfigureEvent: PATHTRACE + DLSS events configured (EnsureOutside + QueueAccess_DontCare).\n");
+        // 写时间戳不改变图形管线绑定，也不要求中断当前 Blit 的 render pass。
+        eventCfg.renderPassPrecondition = kUnityVulkanRenderPass_DontCare;
+        eventCfg.flags = 0;
+        for (int id = kPostFirst; id <= kPostLast; ++id)
+            vulkan->ConfigureEvent(id, &eventCfg);
     }
 
     // GPU 分段计时：查询池建在 Unity 的 VkDevice 上（不支持时静默关闭）
@@ -352,23 +360,64 @@ VPT_UpdateFogBoxes(const VPT_FogBox* boxes, int32_t count)
     VPTDispatch::UpdateFogBoxes(boxes, count);
 }
 
-extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
-VPT_RenderCallback(int32_t eventID)
+static void RenderEvent(int32_t eventID, uint32_t token)
 {
-    // 通过 eventID 区分路径追踪 vs DLSS dispatch
+    if (eventID == VPTDispatch::EVENT_PATHTRACE)
+    {
+        VPTGpuTimer::StartSubmission(token);
+        VPTTrace::Beat();
+        VPTTrace::NextFrame();
+        VPTDispatch::RenderCallback(eventID);
+        VPTTrace::Stage("idle");
+        return;
+    }
     if (eventID == EVENT_DLSS)
     {
+        VPTGpuTimer::MatchSubmission(token);  // 不匹配只中止计时，仍正常执行 RR
         VPTTrace::Stage("VPT_RenderCallback:DLSS");
         VPTTrace::Beat();
         VPT_DLSS_RenderCallback();
         VPTTrace::Stage("idle");
         return;
     }
-    VPTTrace::Beat();
-    // 只推进帧号（给看门狗/日志行前缀用），不写日志：这里是每帧路径。
-    VPTTrace::NextFrame();
-    VPTDispatch::RenderCallback(eventID);
-    VPTTrace::Stage("idle");
+    if (eventID < kPostFirst || eventID > kPostLast || !VPTGpuTimer::MatchSubmission(token))
+        return;
+
+    IUnityGraphicsVulkan* vulkan = VPT_GetUnityVulkan();
+    UnityVulkanRecordingState rec{};
+    if (!vulkan || VPT_IsDeviceLost()
+        || !vulkan->CommandRecordingState(&rec, kUnityVulkanGraphicsQueueAccess_DontCare))
+    {
+        VPTGpuTimer::Abort();
+        return;
+    }
+    if (VPTGpuTimer::ActiveFor(rec.currentFrameNumber))
+        VPTGpuTimer::Mark(rec.commandBuffer, static_cast<VPTGpuTimer::Stage>(
+            VPTGpuTimer::FogComposite + (eventID - kPostFirst)));
+}
+
+extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API
+VPT_RenderCallback(int32_t eventID)
+{
+    RenderEvent(eventID, VPTGpuTimer::kLegacy);
+}
+
+// token 随命令缓冲传递，主线程开关/相机变化不会改写已经入队的事件。
+static void UNITY_INTERFACE_API TimedRenderEvent(int32_t eventID, void* data)
+{
+    RenderEvent(eventID, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data)));
+}
+
+extern "C" UNITY_INTERFACE_EXPORT void* UNITY_INTERFACE_API
+VPT_GpuTimer_GetCallback()
+{
+    return (void*)&TimedRenderEvent;
+}
+
+extern "C" UNITY_INTERFACE_EXPORT int32_t UNITY_INTERFACE_API
+VPT_GpuTimer_GetStatsV2(float* outMs, int32_t maxCount, VPT_GpuTimingInfo* outInfo)
+{
+    return VPTGpuTimer::GetStatsV2(outMs, maxCount, outInfo) ? 1 : 0;
 }
 
 extern "C" UNITY_INTERFACE_EXPORT void* UNITY_INTERFACE_API

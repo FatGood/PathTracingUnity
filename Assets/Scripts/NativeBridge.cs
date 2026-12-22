@@ -669,7 +669,32 @@ public static class NativeBridge
 
     // ── GPU 分段计时（vkCmdWriteTimestamp，调试用） ──────────
 
-    /// <summary>GPU 分段索引（与 native VPTGpuTimer::Stage 一一对应）</summary>
+    // 与 native kPostFirst 和 Stage 中最后四项的顺序保持一致。
+    internal enum GpuEvent { FogComposite = 3, Bloom, Tonemap, Present }
+
+    internal enum GpuInterval
+    {
+        Skin, Blas, InstanceUpload, Tlas,
+        PtMain, FogMarch, FogResolve,
+        Guides, Dlss,
+        FogComposite, Bloom, Tonemap, Present,
+        Count
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GpuTimingInfo
+    {
+        public uint token, frameId, validMask, blasUpdates, blasRebuilds, totalDropped;
+    }
+
+    [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
+    internal static extern IntPtr VPT_GpuTimer_GetCallback();
+
+    [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
+    internal static extern int VPT_GpuTimer_GetStatsV2([Out] float[] ms, int maxCount,
+                                                       out GpuTimingInfo info);
+
+    /// <summary>旧版前置段统计，保留二进制兼容。</summary>
     public enum GpuStage
     {
         Skin = 0,         // 开始 → GPU 蒙皮
@@ -682,8 +707,8 @@ public static class NativeBridge
     }
 
     /// <summary>
-    /// 取回最近一帧完成的 GPU 分段耗时（毫秒）。
-    /// native 侧结果要 1~2 帧后才可用，返回 0 表示暂无新数据（不是错误）。
+    /// 取回一个已完成样本的前置段耗时（毫秒）。
+    /// GPU 结果异步返回，0 表示暂无新数据。
     /// </summary>
     /// <param name="outMs">至少 7 个 float 的非托管缓冲（调用方 pin 住）</param>
     /// <param name="maxCount">缓冲长度</param>

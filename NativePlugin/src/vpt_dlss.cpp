@@ -816,7 +816,8 @@ void VPT_DLSS_RenderCallback()
         return;
     }
 
-    VPTGpuTimer::Mark(cmd);   // T5: DLSS 段开始（T4→T5 之间是 C# 侧的 MotionVector compute）
+    if (VPTGpuTimer::ActiveFor(recState.currentFrameNumber))
+        VPTGpuTimer::Mark(cmd, VPTGpuTimer::Guides);
 
     // The preceding Unity compute writes motion, view depth and reflection.
     // ObserveOnly does not insert a memory dependency for their NGX reads.
@@ -912,7 +913,10 @@ void VPT_DLSS_RenderCallback()
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         0, 1, &guides, 0, nullptr, 0, nullptr);
-    VPTGpuTimer::Mark(cmd);   // T6: DLSS Evaluate 结束（本帧最后一个标记）
+    if (result == NVSDK_NGX_Result_Success)
+        VPTGpuTimer::Mark(cmd, VPTGpuTimer::Dlss);
+    else
+        VPTGpuTimer::Abort();
 
     if (result != NVSDK_NGX_Result_Success)
         fprintf(stderr, "[VPT-DLSS] RR EvaluateFeature failed: 0x%x\n", result);
