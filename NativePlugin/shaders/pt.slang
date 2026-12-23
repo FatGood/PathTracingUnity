@@ -601,6 +601,11 @@ void fogMarchRgen()
     if (cam.fogParams4.w > 0.5f) repHit = 1e30f;
     float tEnd = min(repHit, cam.fogParams2.z / cosT);   // 体积远平面也截断
 
+    // Animate only when a temporal filter is available.
+    float2 pixelCenter = float2(c) + 0.5f;
+    float phaseXY = frac(52.982f * frac(dot(pixelCenter, float2(0.06711056f, 0.00583715f))));
+    float phaseTime = cam.fogParams.x > 2.5f
+        ? frac(float(uint(cam.frameMaxDepth.x) & 4095u) * 0.618033989f) : 0.0f;
     float3 S = float3(0.0f);
     float  T = 1.0f;
     float  z0 = SliceToViewZ(0.0f);
@@ -640,7 +645,10 @@ void fogMarchRgen()
 
                 for (uint k = 0u; k < uint(n); k++)
                 {
-                    float  t = lo + (float(k) + 0.5f) * dt;
+                    float xi = cam.fogParams.x > 1.5f
+                        ? frac(phaseXY + phaseTime + float(i) * 0.569840291f + float(k) * 0.754877666f)
+                        : 0.5f;
+                    float t = lo + (float(k) + xi) * dt;
                     float3 P = ro + dir * t;
 
                     // 1) 介质：多盒叠加
@@ -718,8 +726,13 @@ void fogMarchRgen()
                         Ls += sigmaS * phase * vis * exp(-tauL) * Lcolor;   // radiance / m
                     }
 
-                    S += T * Ls * dt;
-                    T *= exp(-sigmaT * dt);
+                    // Ls includes sigmaS. Integrate attenuation over the full stratum.
+                    float tau = sigmaT * dt;
+                    float stepT = exp(-tau);
+                    float integral = tau < 1e-3f ? dt * (1.0f - 0.5f * tau)
+                                                 : (1.0f - stepT) / sigmaT;
+                    S += T * Ls * integral;
+                    T *= stepT;
                 }
             }
 

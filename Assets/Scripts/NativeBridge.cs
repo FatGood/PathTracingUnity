@@ -615,7 +615,7 @@ public static class NativeBridge
         public float pad;
         public float envIntensity;
         public float envRotation;
-        /// <summary>体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写）, w=maxLights</summary>
+        /// <summary>体积雾全局参数：x=0 关闭 / 1 中点 / 2 静态抖动 / 3 时域抖动, y=debugMode, z=boxCount（native 会覆写）, w=maxLights</summary>
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
         public float[] fogParams;
         /// <summary>froxel 参数：x=gridZ（3D 深度分辨率）, y=zNear, z=zFar(fogVolumeFar), w=k</summary>

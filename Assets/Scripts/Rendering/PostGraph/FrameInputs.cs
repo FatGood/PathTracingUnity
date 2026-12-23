@@ -42,6 +42,9 @@ namespace URPPT.Rendering
         /// 所以只有「刚重建 RT / native 跳过 dispatch」的头几帧需要透传。
         /// </summary>
         public bool FogValid;
+        public bool FogTemporal, FogReset;
+        public float FogFar;
+        public int FogSignature;
 
         public Matrix4x4 View;
         public Matrix4x4 Proj;

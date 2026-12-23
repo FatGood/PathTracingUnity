@@ -7,6 +7,7 @@ namespace URPPT.Rendering
     {
         public Material Tonemap;
         public Material Bloom;
+        public Material FogTemporal;
         public Material FogComposite;
     }
 
@@ -34,10 +35,14 @@ namespace URPPT.Rendering
             if (inputs.Fog != null && materials.FogComposite != null)
             {
                 RgTexture fog = g.Import(inputs.Fog, "Input.Fog");
+                RgTexture history = default;
+                if (inputs.FogTemporal)
+                    history = g.Add(new FogTemporalPass(materials.FogTemporal) { Input = fog });
                 color = g.Add(new FogCompositePass(materials.FogComposite)
                 {
                     Input = color,
                     Fog = fog,
+                    History = history,
                 });
             }
 

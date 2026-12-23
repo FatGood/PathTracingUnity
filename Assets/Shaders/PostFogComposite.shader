@@ -26,7 +26,7 @@ Shader "Hidden/URPPT/PostFogComposite"
             #include "UnityCG.cginc"
 
             sampler2D _MainTex;
-            sampler2D _FogTex;
+            sampler2D _FogTex, _FogScatter;
             float _FogDebugMode;   // 0=正常合成，非 0=调试视图
             float _FogValid;       // 0 = 雾图本帧不可信（新图/还没写入）→ 直接透传
 
@@ -40,7 +40,7 @@ Shader "Hidden/URPPT/PostFogComposite"
                 if (_FogValid < 0.5)
                     return c;
 
-                float4 f = tex2D(_FogTex, i.uv);
+                float4 f = float4(tex2D(_FogScatter, i.uv).rgb, tex2D(_FogTex, i.uv).a);
 
                 // ── 调试视图（S5 的 debugMode）──
                 // 这些分支是渲染常量的均匀分支（整屏同一个值），代价可忽略；

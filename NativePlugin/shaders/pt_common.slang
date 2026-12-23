@@ -104,7 +104,7 @@ struct CameraUBO
     uint               samplesPerPixel; // 196
     float              envIntensity;   // 200  HDR env intensity multiplier
     float              envRotation;    // 204  HDR env 绕 Y 轴旋转，单位弧度
-    float4             fogParams;      // 208  x=enabled, y=debugMode, z=fogBoxCount, w=fogMaxLights
+    float4             fogParams;      // 208  x=0 off/1 midpoint/2 static/3 temporal, y=debugMode, z=fogBoxCount, w=fogMaxLights
     float4             fogParams2;     // 224  x=gridZ, y=zNear, z=zFar(米), w=k(分布指数)
     float4             fogParams3;     // 240  x=gridX, y=gridY, z=volumeReady, w=预留
     float4             fogParams4;     // 256  x=minStep(米), y=maxStepsPerSlice, z/w=预留

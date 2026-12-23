@@ -24,6 +24,8 @@ namespace URPPT.Rendering
 
         /// <summary>雾图句柄（Import 进图的外部资源）。</summary>
         public RgTexture Fog;
+        public RgTexture History;
+        static readonly int IdScatter = Shader.PropertyToID("_FogScatter");
 
         public FogCompositePass(Material material)
         {
@@ -34,6 +36,7 @@ namespace URPPT.Rendering
         {
             g.Read(Input);
             g.Read(Fog);
+            if (History.IsValid) g.Read(History);
 
             Output = g.Create(new RgTextureDesc
             {
@@ -56,6 +59,7 @@ namespace URPPT.Rendering
             // debugMode 每帧从 inputs 读：只改 uniform 的参数不能进图拓扑签名，
             // 否则 Play 中切调试视图不会生效（方案 §5 的「拓扑只随 pass/资源数量变」）。
             ctx.cmd.SetGlobalTexture(IdFogTex, fog);
+            ctx.cmd.SetGlobalTexture(IdScatter, History.IsValid ? ctx.Get(History) : fog);
             ctx.cmd.SetGlobalFloat(IdDebugMode, ctx.inputs.FogDebugMode);
             ctx.cmd.SetGlobalFloat(IdFogValid, ctx.inputs.FogValid ? 1f : 0f);
             ctx.cmd.Blit(src, dst, _material, 0);

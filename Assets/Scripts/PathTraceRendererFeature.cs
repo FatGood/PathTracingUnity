@@ -80,6 +80,11 @@ public class PathTraceRendererFeature : ScriptableRendererFeature
              "雾盒本体在场景里的 PtFogBox 组件上（σt/albedo/g/范围），不在这里。")]
     public bool fogEnabled = true;
 
+    [Tooltip("在每步内部抖动采样，关闭后使用固定中点。")]
+    public bool fogJitter = true;
+    [Tooltip("对散射做独立时域重投影。关闭后固定抖动相位。")]
+    public bool fogTemporal = true;
+
     [Tooltip("雾调试图：0=正常合成 / 1=显示 T / 2=显示 S / 3=盒 mask / 4=仅可见性 / 5=雾深度（tFogEnd/farPlane，灰度）。\n" +
              "非 0 时后置段的雾合成 pass 会把调试值直接铺到画面上。")]
     [Range(0, 5)] public int fogDebugMode = 0;
@@ -538,12 +543,13 @@ public class PathTraceRenderPass : ScriptableRenderPass
         VptTrace.Stage("Execute:SyncInstances");
         mm.SyncInstancesNative();
         // Treat hard cuts separately from continuous animation and camera motion.
-        bool reset = !_hasPrev || _prevFrame + 1 != Time.frameCount || camera != _prevCamera
+        bool cameraCut = _prevFrame + 1 != Time.frameCount || camera != _prevCamera
             || mm != _prevManager || _prevSceneRevision != mm.SceneRevision
             || _prevHistoryRevision != _feature.HistoryRevision || _prevLegacyY != _feature.legacyJitterY
             || Vector3.SqrMagnitude(camera.transform.position - _prevPosition) > 25f
             || Quaternion.Angle(camera.transform.rotation, _prevRotation) > 45f
             || Mathf.Abs(camera.fieldOfView - _prevFov) > 10f;
+        bool reset = !_hasPrev || cameraCut;
         Matrix4x4 prevViewProj = reset ? curProj * curView : _prevProj * _prevView;
 
         int lightCount = (LightManager.Instance != null && LightManager.Instance.Lights != null)
@@ -569,6 +575,17 @@ public class PathTraceRenderPass : ScriptableRenderPass
         float fogMinStep = _feature.fogMinStep > 1e-3f ? Mathf.Clamp(_feature.fogMinStep, 0.05f, 4f) : 0.5f;
         int   fogMaxSteps = _feature.fogMaxStepsPerSlice >= 1 ? Mathf.Clamp(_feature.fogMaxStepsPerSlice, 1, 32) : 8;
         float fogFar    = _feature.fogVolumeFar     >= 1f ? _feature.fogVolumeFar : 80f;
+
+        bool temporal = _feature.fogEnabled && _feature.fogTemporal && PostGraphConfig.Enabled
+            && (_feature.fogDebugMode == 0 || _feature.fogDebugMode == 2)
+            && FogBoxManager.Instance != null && FogBoxManager.Instance.UploadedCount > 0
+            && Time.frameCount >= _fogValidFromFrame;
+        if (temporal)
+        {
+            EnsurePostGraph();
+            temporal = _postGraph != null && _postGraphMaterials.FogTemporal != null
+                && _postGraphMaterials.FogTemporal.shader.isSupported && _postGraphMaterials.FogComposite != null;
+        }
 
         var camData = new NativeBridge.VPT_CameraData
         {
@@ -599,11 +616,11 @@ public class PathTraceRenderPass : ScriptableRenderPass
                   (_feature.enableBoundaryTransmission ? 4 : 0)),
             envIntensity = _feature.envIntensity,
             envRotation = _feature.envRotation * Mathf.Deg2Rad,
-            // 体积雾全局参数：x=enabled, y=debugMode, z=boxCount（native 会覆写为实际上传数量）,
+            // 体积雾全局参数：x=0 关闭 / 1 中点 / 2 静态抖动 / 3 时域抖动, y=debugMode, z=boxCount（native 会覆写为实际上传数量）,
             // w=fogMaxLights。盒参数在 PtFogBox 组件上，不在这里。
             fogParams = new float[]
             {
-                _feature.fogEnabled ? 1f : 0f,
+                !_feature.fogEnabled ? 0f : !_feature.fogJitter ? 1f : temporal ? 3f : 2f,
                 _feature.fogDebugMode,
                 FogBoxManager.Instance != null ? FogBoxManager.Instance.UploadedCount : 0,
                 Mathf.Max(0, _feature.fogMaxLights)
@@ -703,7 +720,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
         RenderTexture presentSource = useDlssOutput ? _dlssOutputRT : _outputRT;
         if (presentSource != null)
         {
-            Present(cmd, context, camera, colorTarget, presentSource, jitter, timing);
+            Present(cmd, context, camera, colorTarget, presentSource, jitter, timing, temporal, cameraCut);
             // PostGraph 与直接 Blit 两条路径共用同一终点。
             timing.Mark(cmd, NativeBridge.GpuEvent.Present);
         }
@@ -897,11 +914,36 @@ public class PathTraceRenderPass : ScriptableRenderPass
     {
     }
 
-    /// <summary>
-    /// 把前置段的结果交给后置段；图不可用/关闭时退回旧的直接 Blit。
-    /// </summary>
+    // 仅散射历史使用，独立于 DLSS 的启用状态。
+    private int FogSignature()
+    {
+        var h = new System.HashCode();
+        h.Add(FogBoxManager.Instance.UploadedHash);
+        h.Add(_feature.fogJitter);
+        h.Add(_feature.fogVolumeSlices);
+        h.Add(_feature.fogVolumeTilePx);
+        h.Add(_feature.fogVolumeFar);
+        h.Add(_feature.fogMinStep);
+        h.Add(_feature.fogMaxStepsPerSlice);
+        h.Add(_feature.fogMaxLights);
+        h.Add(_feature.fogDepthMode);
+        h.Add(_feature.fogFullRange);
+        var lights = LightManager.Instance != null ? LightManager.Instance.Lights : null;
+        if (lights != null)
+            foreach (var light in lights)
+            {
+                h.Add(light.positionOrDir);
+                h.Add(light.color);
+                h.Add(light.range);
+                h.Add(light.type);
+            }
+        return h.ToHashCode();
+    }
+
+    // 把前置段的结果交给后置段，图不可用时直接 Blit。
     private void Present(CommandBuffer cmd, ScriptableRenderContext context, Camera camera,
-                         RTHandle colorTarget, RenderTexture source, Vector2 jitter, PtGpuTiming.Recorder timing)
+                         RTHandle colorTarget, RenderTexture source, Vector2 jitter, PtGpuTiming.Recorder timing,
+                         bool temporal, bool cameraCut)
     {
         if (!PostGraphConfig.Enabled)
         {
@@ -933,6 +975,10 @@ public class PathTraceRenderPass : ScriptableRenderPass
             FrameIndex = Time.frameCount,
             FogDebugMode = _feature.fogEnabled ? _feature.fogDebugMode : 0,
             FogValid = Time.frameCount >= _fogValidFromFrame,
+            FogTemporal = temporal,
+            FogReset = cameraCut,
+            FogFar = _feature.fogVolumeFar >= 1f ? _feature.fogVolumeFar : 80f,
+            FogSignature = temporal ? FogSignature() : 0,
         };
 
         VptTrace.Stage("Execute:PostGraph");
@@ -991,6 +1037,8 @@ public class PathTraceRenderPass : ScriptableRenderPass
             _postGraphMaterials.Tonemap = CreatePostMaterial("Hidden/URPPT/PostTonemap", "tonemap");
         if (_postGraphMaterials.Bloom == null)
             _postGraphMaterials.Bloom = CreatePostMaterial("Hidden/URPPT/PostBloom", "bloom");
+        if (_postGraphMaterials.FogTemporal == null)
+            _postGraphMaterials.FogTemporal = CreatePostMaterial("Hidden/URPPT/PostFogTemporal", "fog temporal");
         if (_postGraphMaterials.FogComposite == null)
             _postGraphMaterials.FogComposite = CreatePostMaterial("Hidden/URPPT/PostFogComposite", "fog composite");
 
@@ -1042,6 +1090,7 @@ public class PathTraceRenderPass : ScriptableRenderPass
 
         DestroyPostMaterial(ref _postGraphMaterials.Tonemap);
         DestroyPostMaterial(ref _postGraphMaterials.Bloom);
+        DestroyPostMaterial(ref _postGraphMaterials.FogTemporal);
         DestroyPostMaterial(ref _postGraphMaterials.FogComposite);
 
         _timing.Clear();

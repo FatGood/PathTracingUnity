@@ -24,7 +24,16 @@ namespace URPPT.Rendering
 
         CompiledPlan _plan;
 
-        bool _hasKey;
+        bool _hasKey, _fogTemporal;
+        RenderTexture _colorInput, _fogInput;
+
+        // Both textures belong to this plan. Keep Output pointing to the latest write.
+        internal void SwapHistory(RgTexture output, RgTexture previous)
+        {
+            var textures = _plan.Textures;
+            int a = output.Id - 1, b = previous.Id - 1;
+            (textures[a], textures[b]) = (textures[b], textures[a]);
+        }
         int _keyW, _keyH;
         int _keyColorW, _keyColorH, _keyColorFormat;
         int _keyTopology;
@@ -122,7 +131,8 @@ namespace URPPT.Rendering
 
         bool NeedsRebuild(int w, int h, FrameInputs inputs)
         {
-            if (!_hasKey)
+            if (!_hasKey || _fogTemporal != inputs.FogTemporal ||
+                _colorInput != inputs.Color || _fogInput != inputs.Fog)
                 return true;
             if (_keyW != w || _keyH != h)
                 return true;
@@ -202,6 +212,9 @@ namespace URPPT.Rendering
         void MarkKey(int w, int h, FrameInputs inputs)
         {
             _hasKey = true;
+            _fogTemporal = inputs.FogTemporal;
+            _colorInput = inputs.Color;
+            _fogInput = inputs.Fog;
             _keyW = w;
             _keyH = h;
             _keyColorW = inputs.Color.width;

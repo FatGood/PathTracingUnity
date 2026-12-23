@@ -37,6 +37,7 @@ public class FogBoxManager : MonoBehaviour
 
     /// <summary>本帧实际上传的盒数（已剔除禁用 / 退化 / 超上限的）。</summary>
     public int UploadedCount => _count;
+    public int UploadedHash { get; private set; }
 
     // ── 内部状态 ──
     private PtFogBox[] _boxes = new PtFogBox[0];
@@ -212,16 +213,15 @@ public class FogBoxManager : MonoBehaviour
         // 走 SafeUpdateFogBoxes：加载到旧版 DLL 时只告警一次，不会每帧抛异常。
         NativeBridge.SafeUpdateFogBoxes(_pinned.AddrOfPinnedObject(), _count);
 
+        UploadedHash = ComputeHash();
         if (logFogBoxes)
-            LogIfChanged();
+            LogIfChanged(UploadedHash);
     }
 
     /// <summary>
-    /// 仅在「上传的数据真的变了」时打一行（拖动 GO / 拖 sigmaT / 关 contribute 的验证依据）。
-    /// 用整块 buffer 的哈希判定，所以稳态零输出；拖动时数据每帧都变，按 DataLogInterval 限频
-    /// （盒数变化不受限，因为那是验证「剔除是否正确」的关键信息）。
+    /// 雾历史失效与日志共用上传数据签名，不依赖日志开关或限频。
     /// </summary>
-    private void LogIfChanged()
+    private int ComputeHash()
     {
         int hash = 17;
         unchecked
@@ -235,6 +235,11 @@ public class FogBoxManager : MonoBehaviour
             hash = hash * 31 + _count;
         }
 
+        return hash;
+    }
+
+    private void LogIfChanged(int hash)
+    {
         if (hash == _lastLoggedHash)
             return;
 
