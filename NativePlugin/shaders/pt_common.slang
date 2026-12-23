@@ -196,17 +196,20 @@ struct InstanceInfo
 [[vk::binding(8, 0)]] StructuredBuffer<VPT_Material> materials;
 [[vk::binding(9, 0)]] StructuredBuffer<VPT_Light>    lights;
 
-// ── 雾盒数组（binding 20，48B/盒，与 vpt_types.h VPT_FogBox 严格一致）──
+// ── 雾盒数组（binding 20，64B/盒，与 vpt_types.h VPT_FogBox 严格一致）──
 // 每帧由 C# 侧 FogBoxManager 通过 host-visible SSBO 上传（不走 VPT_SceneUpdate），
 // 所以雾盒可以每帧移动/改参数。只有前 fogParams.z 个是有效数据。
 //   mn     : xyz = 世界 AABB min，w = sigmaT（1/m）
 //   mx     : xyz = 世界 AABB max，w = g（HG 非对称因子）
 //   albedo : rgb = 单次散射反照率（σs = σt·albedo），w = 预留（falloff / flags）
+//   params : x = 固定透射率 T=1 开关（0/1，仍贡献散射 S，只不衰减场景颜色），
+//            y = S 整体缩放（缩放该盒的散射源 σs），zw = 预留
 struct VPT_FogBox
 {
     float4 mn;
     float4 mx;
     float4 albedo;
+    float4 params;
 };
 
 // 编译期上界，必须与 vpt_types.h VPT_MAX_FOG_BOXES / C# FogBoxManager.MaxFogBoxes 一致

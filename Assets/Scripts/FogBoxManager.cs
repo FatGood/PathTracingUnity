@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using UnityEngine;
 
 /// <summary>
-/// 雾盒收集器：场景里的 <see cref="PtFogBox"/> → 48B/盒数组 → native host-visible SSBO。
+/// 雾盒收集器：场景里的 <see cref="PtFogBox"/> → 64B/盒数组 → native host-visible SSBO。
 ///
 /// 与 <see cref="LightManager"/> 的形态相同（单例、Awake 收集、统计日志），但**刷新是每帧的**：
 /// 雾盒要能拖动/改参数实时生效，所以不走 VPT_SceneUpdate（那条路只在场景构建时上传一次，
@@ -59,7 +59,7 @@ public class FogBoxManager : MonoBehaviour
     /// <summary>数据变化日志的最小间隔（秒）。拖动时每帧都变，限频避免刷屏；盒数变化不受限。</summary>
     private const float DataLogInterval = 0.25f;
 
-    /// <summary>上传缓冲（pinned）：定长 MaxFogBoxes × 48B，永久复用，不每帧分配。</summary>
+    /// <summary>上传缓冲（pinned）：定长 MaxFogBoxes × 64B，永久复用，不每帧分配。</summary>
     private NativeBridge.VPT_FogBox[] _buffer = new NativeBridge.VPT_FogBox[MaxFogBoxes];
     private GCHandle _pinned;
 
@@ -198,6 +198,10 @@ public class FogBoxManager : MonoBehaviour
             _buffer[n].mn = new Vector4(min.x, min.y, min.z, sigmaT);
             _buffer[n].mx = new Vector4(max.x, max.y, max.z, g);
             _buffer[n].albedo = new Vector4(a.r, a.g, a.b, 0f);
+            _buffer[n].renderParams = new Vector4(
+                box.forceTransmittanceOne ? 1f : 0f,
+                Mathf.Max(0f, box.scatterScale),
+                0f, 0f);
             n++;
         }
 
@@ -231,6 +235,7 @@ public class FogBoxManager : MonoBehaviour
                 hash = hash * 31 + _buffer[i].mn.GetHashCode();
                 hash = hash * 31 + _buffer[i].mx.GetHashCode();
                 hash = hash * 31 + _buffer[i].albedo.GetHashCode();
+                hash = hash * 31 + _buffer[i].renderParams.GetHashCode();
             }
             hash = hash * 31 + _count;
         }
@@ -263,7 +268,7 @@ public class FogBoxManager : MonoBehaviour
         int show = Mathf.Min(_count, 4);
         for (int i = 0; i < show; i++)
         {
-            Vector4 mn = _buffer[i].mn, mx = _buffer[i].mx, al = _buffer[i].albedo;
+            Vector4 mn = _buffer[i].mn, mx = _buffer[i].mx, al = _buffer[i].albedo, pr = _buffer[i].renderParams;
             sb.Append("\n  [").Append(i).Append("] min=(")
               .Append(mn.x.ToString("F2")).Append(", ").Append(mn.y.ToString("F2")).Append(", ")
               .Append(mn.z.ToString("F2")).Append(") max=(")
@@ -271,7 +276,9 @@ public class FogBoxManager : MonoBehaviour
               .Append(mx.z.ToString("F2")).Append(") σt=").Append(mn.w.ToString("F3"))
               .Append(" g=").Append(mx.w.ToString("F2"))
               .Append(" albedo=(").Append(al.x.ToString("F2")).Append(", ")
-              .Append(al.y.ToString("F2")).Append(", ").Append(al.z.ToString("F2")).Append(")");
+              .Append(al.y.ToString("F2")).Append(", ").Append(al.z.ToString("F2")).Append(")")
+              .Append(" T1=").Append(pr.x > 0.5f ? "on" : "off")
+              .Append(" S×").Append(pr.y.ToString("F2"));
         }
         if (_count > show)
             sb.Append("\n  ... 其余 ").Append(_count - show).Append(" 个略");

@@ -589,7 +589,7 @@ void VPTDispatch::InitPathTracePipeline(VkDevice device, VkPhysicalDevice gpu)
         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, s_PathUBOBuffer, s_PathUBOMemory, &s_PathUBOMapped);
     if (res != VK_SUCCESS) { Fail("UBO create", res); return; }
 
-    // 7.1 雾盒数组 SSBO（persistent, mapped；定长 = VPT_MAX_FOG_BOXES × 48B）
+    // 7.1 雾盒数组 SSBO（persistent, mapped；定长 = VPT_MAX_FOG_BOXES × 64B）
     //     空数组也必须绑合法 buffer（不能绑 null，方案 §6 S1「常踩」）。
     res = CreateHostBuffer(device, gpu, (VkDeviceSize)sizeof(VPT_FogBox) * VPT_MAX_FOG_BOXES,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, s_FogBoxBuffer, s_FogBoxMemory, &s_FogBoxMapped);

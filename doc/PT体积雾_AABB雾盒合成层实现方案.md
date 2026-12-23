@@ -328,7 +328,7 @@ barrier 2（7 图 → SHADER_READ_ONLY，dst 已含 compute+fragment）
 
 #### 5.7.2 世界 AABB 还是 OBB
 
-v1 只吃世界 AABB：每盒 48 B、shader 6 次 slab、无矩阵乘。OBB（传 3×4 矩阵 + 局部盒）其实只多 ~12 flops，但会引入「非均匀缩放时 `t` 不再等于世界米」这个单位坑，放迭代。代价是旋转的雾盒外扩一点，通常可接受。
+v1 只吃世界 AABB：每盒 64 B、shader 6 次 slab、无矩阵乘。OBB（传 3×4 矩阵 + 局部盒）其实只多 ~12 flops，但会引入「非均匀缩放时 `t` 不再等于世界米」这个单位坑，放迭代。代价是旋转的雾盒外扩一点，通常可接受。
 
 ⚠️ 比旋转更常见的作者向问题：**AABB 对非盒形物体会明显外扩**。挂在整栋教堂/城堡上，雾会把塔楼外、墙体外的空气一起填满，出现「室内外都起雾 / 雾从墙外渗进来」。正确用法是**专门建一个空 GO（或缩放到所需范围）当雾体**，而不是挂在复杂的建筑 mesh 上。
 
@@ -358,7 +358,7 @@ v1 只吃世界 AABB：每盒 48 B、shader 6 次 slab、无矩阵乘。OBB（�
 | 上传 | `VPT_UpdateFogBoxes(const VPT_FogBox*, int count)`：`memcpy` 到 mapped 指针 + 记录 count。**由 `PathTraceRendererFeature.Execute` 在 `PrepareDispatch` 之前调用**（同一函数内、同一帧，没有跨帧时序问题；不要用 `LateUpdate`，SRP 下执行顺序不保证） |
 | 同步 | 把现有 `uboBarrier` 扩成 2 个 `VkBufferMemoryBarrier`（UBO + 盒数组），同样是 `HOST_WRITE → SHADER_READ`，位置不变（`vpt_dispatch.cpp:1148`） |
 | 帧在飞 | 与现有 UBO **同一套假设**：单缓冲 + 4 套描述符环（`kDescRingSize = 4`，注释写「覆盖 Unity 最多 ~3 帧在飞」）⇒ 最多 1~3 帧的数据年龄。相机矩阵看不出来，移动的雾盒也看不出来（最多滞后 1 帧）。若真出现「雾盒比物体快半帧」，把盒数组改成 4 份 ring buffer、按 set 下标写描述符即可——**不改 shader** |
-| 上限 | `MaxFogBoxes = 16` **定稿**：C#/C++ 同名常量，shader 里是编译期循环上界 `MAX_FOG_BOXES`；SSBO 定长 `16 × 48 B = 768 B`；超出部分截断 + 限频 warning |
+| 上限 | `MaxFogBoxes = 16` **定稿**：C#/C++ 同名常量，shader 里是编译期循环上界 `MAX_FOG_BOXES`；SSBO 定长 `16 × 64 B = 1024 B`；超出部分截断 + 限频 warning |
 
 > 这条设计的好处：拖动 GO、拖 `sigmaT` 滑杆、开关 `contribute` 全部**实时生效**，调参体验和 `PostGraphSettings` 一样。
 
@@ -372,13 +372,16 @@ v1 只吃世界 AABB：每盒 48 B、shader 6 次 slab、无矩阵乘。OBB（�
 | `albedo` | Color | 单次散射反照率（`σs = σt·albedo`），决定雾/光束颜色 |
 | `g` | float | HG 非对称因子，`0` = 各向同性，`0.3~0.6` = 丁达尔 |
 | `contribute` | bool | 临时关掉某个盒而不删 GO |
+| `forceTransmittanceOne` | bool | 美术开关：开时该盒的 T（透射率）固定为 1.0，只保留散射 S、不衰减其后场景；关时无作用 |
+| `scatterScale` | float | 美术参数：整体缩放该盒对 S 的贡献（缩放散射源 σs），不影响 σt / T |
 
-每盒 **48 B（3×vec4）**，字段顺序与 §7 的「雾盒 SSBO 布局」一一对应：
+每盒 **64 B（4×vec4）**，字段顺序与 §7 的「雾盒 SSBO 布局」一一对应：
 
 ```
 vec4 mn;      // xyz = 世界 min, w = sigmaT
 vec4 mx;      // xyz = 世界 max, w = g
 vec4 albedo;  // rgb = albedo, w = 预留（falloff / flags）
+vec4 params;  // x = 固定 T=1 开关(0/1), y = S 整体缩放, zw = 预留
 ```
 
 #### 5.7.6 收集与刷新（C# 侧）
@@ -497,7 +500,7 @@ vec4 albedo;  // rgb = albedo, w = 预留（falloff / flags）
 | C# 收集器 | `Assets/Scripts/FogBoxManager.cs` | 新建 | 照 `LightManager.cs`：`Instance` / `Awake` 收集 / `FogBoxes[]` / 剔除与上限 |
 | C# 参数 | `Assets/Scripts/PathTraceRendererFeature.cs` | `:37-70` Inspector | 只放全局开关 + `debugMode`；盒参数在组件上 |
 | C# 组装 | 同上 | `:507-532` 填 `camData` | 填 1×vec4（`enabled / debugMode / count / maxLights`） |
-| C# 结构 | `Assets/Scripts/NativeBridge.cs` | `:520-530` 附近 | 新增 `VPT_FogBox`（48 B）+ `extern VPT_UpdateFogBoxes(IntPtr, int)`；**补 `Marshal.SizeOf` 断言** |
+| C# 结构 | `Assets/Scripts/NativeBridge.cs` | `:520-530` 附近 | 新增 `VPT_FogBox`（64 B）+ `extern VPT_UpdateFogBoxes(IntPtr, int)`；**补 `Marshal.SizeOf` 断言** |
 | C# 结构镜像 | 同上 | `:534-553` `VPT_CameraData` | 追加 1×`float[]`（`fogParams`） |
 | C# RT | 同上 | `:884-904` `EnsureRTs` | 新增 `fogRT`（输出分辨率、RGBAHalf、Bilinear） |
 | C# 前置段 | 同上 | `:540-552` | `FogBoxManager.RefreshAndUpload()` + `VPT_UpdateFogBoxes()` 必须在 `PrepareDispatch` **之前**；`PrepareDispatch` 多传 `fogRT` |
@@ -506,10 +509,10 @@ vec4 albedo;  // rgb = albedo, w = 预留（falloff / flags）
 | C# PostGraph | 同上 | `PostGraphPipeline.cs:34` | `Import(Fog)` → 插 `FogCompositePass`，在 Bloom **之前** |
 | C# 新 Pass | 同上 | 新建 `Passes/FogCompositePass.cs` | 照 `TonemapPass.cs` 的写法；一个全屏 shader |
 | C# 新 shader | `Assets/Shaders/` | 新建 | `C = C·a + rgb`（一个 `Blit` 材质，无分支） |
-| C++ 类型 | `NativePlugin/src/vpt_types.h` | `:120-135` / 新增 | `VPT_CameraData` 追加 1×vec4；新增 `VPT_FogBox`（48 B，`static_assert` 钉死）。**`VPT_SceneUpdate` 不动**——盒走每帧上传（§5.7.4） |
+| C++ 类型 | `NativePlugin/src/vpt_types.h` | `:120-135` / 新增 | `VPT_CameraData` 追加 1×vec4；新增 `VPT_FogBox`（64 B，`static_assert` 钉死）。**`VPT_SceneUpdate` 不动**——盒走每帧上传（§5.7.4） |
 | C++ UBO | `NativePlugin/src/vpt_dispatch.cpp` | `:128` 208 B → 224 B | 追加 1×vec4 |
 | C++ 填充 | 同上 | `:439-465` | 逐字段赋值；`memcpy` 字节数跟着改（208 → 224） |
-| C++ SSBO | 同上 | `:193` 旁 | `binding 20` 盒数组：`HOST_VISIBLE\|COHERENT`、定长 `16 × 48 B = 768 B`、永久 map（照 `:342` 的 UBO 写法） |
+| C++ SSBO | 同上 | `:193` 旁 | `binding 20` 盒数组：`HOST_VISIBLE\|COHERENT`、定长 `16 × 64 B = 1024 B`、永久 map（照 `:342` 的 UBO 写法） |
 | C++ 上传 | 同上 | 新增导出 | `VPT_UpdateFogBoxes(const VPT_FogBox*, int)` → `memcpy` + 记 count |
 | C++ barrier | 同上 | `:1148` | `uboBarrier` → 2 个 buffer barrier（UBO + 盒数组），`HOST_WRITE → SHADER_READ` |
 | C++ 描述符 | 同上 | `:193` 19 → 21 | `binding 19` 雾图 STORAGE_IMAGE、`binding 20` 盒数组 STORAGE_BUFFER（pool 计数同步 +1/+1） |
@@ -527,15 +530,16 @@ vec4 albedo;  // rgb = albedo, w = 预留（falloff / flags）
 |---|---|---|
 | 208 | `fogParams` (vec4) | x = `enabled`，y = `debugMode`，z = `fogBoxCount`，w = `fogMaxLights` |
 
-**雾盒 SSBO 布局（binding 20，48 B / 盒，对齐 GLSL `vec4[3]`）**
+**雾盒 SSBO 布局（binding 20，64 B / 盒，对齐 GLSL `vec4[4]`）**
 
 | 偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | `mn` (vec4) | xyz = 世界 AABB min，w = `sigmaT`（1/m） |
 | 16 | `mx` (vec4) | xyz = 世界 AABB max，w = `g`（HG 非对称） |
 | 32 | `albedo` (vec4) | rgb = 单次散射反照率（`σs = σt·albedo`），w = 预留（falloff / flags） |
+| 48 | `params` (vec4) | x = 固定 T=1 开关（0/1），y = S 整体缩放，zw = 预留 |
 
-> 顺序必须 C# / `vpt_types.h` / `pt_common.slang` 三侧完全一致。std140/std430 下 vec4 天然 16B 对齐，无隐式 padding；`VPT_FogBox` 与 `VPT_Light` 一样用 `static_assert(sizeof(...) == 48)` 钉死。
+> 顺序必须 C# / `vpt_types.h` / `pt_common.slang` 三侧完全一致。std140/std430 下 vec4 天然 16B 对齐，无隐式 padding；`VPT_FogBox` 与 `VPT_Light` 一样用 `static_assert(sizeof(...) == 64)` 钉死。
 
 ---
 
@@ -667,8 +671,8 @@ vec4 albedo;  // rgb = albedo, w = 预留（falloff / flags）
 |---|---|---|
 | `VPT_CameraData` | 224 B | `fogParams`(208: enabled/debugMode/boxCount/maxLights)、`fogParams2`(224: stepSize) |
 | `PathTraceCameraUBO` | 240 B | 同上（+ `fogParams2`）；`static_assert` 校验 208/224 两个偏移 |
-| `VPT_FogBox` | 48 B | `mn`(xyz=min, w=σt)、`mx`(xyz=max, w=g)、`albedo`(rgb) |
-| 雾盒 SSBO | 16×48 B | binding 20，`HOST_VISIBLE|COHERENT` 永久 map |
+| `VPT_FogBox` | 64 B | `mn`(xyz=min, w=σt)、`mx`(xyz=max, w=g)、`albedo`(rgb)、`params`(x=固定 T=1, y=S 缩放) |
+| 雾盒 SSBO | 16×64 B | binding 20，`HOST_VISIBLE|COHERENT` 永久 map |
 
 `fogParams.z`（盒数）由 **native 按本帧实际上传数量覆写**，避免 C# 与 SSBO 两个真相来源。
 

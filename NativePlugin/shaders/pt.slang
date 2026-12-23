@@ -660,7 +660,8 @@ void fogMarchRgen()
                         VPT_FogBox b = fogBoxes[bi];
                         if (any(P < b.mn.xyz) || any(P > b.mx.xyz)) continue;
                         sigmaT += b.mn.w;
-                        sigmaS += max(b.albedo.rgb, float3(0.0f)) * b.mn.w;
+                        // S 整体缩放（params.y）：只缩放该盒的散射源 σs，不影响 σt / T
+                        sigmaS += max(b.albedo.rgb, float3(0.0f)) * b.mn.w * max(b.params.y, 0.0f);
                         gNum   += b.mn.w * b.mx.w;
                     }
                     if (sigmaT <= 0.0f) continue;        // 空隙：T 不变
@@ -668,12 +669,16 @@ void fogMarchRgen()
                     float g = gNum / sigmaT;
 
                     // 2) 每盏灯：1 条阴影透射 + 多盒光侧光深（与旧 inject 同一套）
+                    // 光源分两趟：先打完全部平行光（type==1），再用剩余额度打其他光源。
+                    // 这样 lightCap 截断时优先保住平行光（主光柱），不会因为灯顺序被点光挤掉。
                     float3 Ls = float3(0.0f);
                     uint   used = 0u;
+                    for (uint pass = 0u; pass < 2u && used < lightCap; pass++)
                     for (uint li = 0u; li < lightN && used < lightCap; li++)
                     {
                         VPT_Light Lt = lights[li];
                         const bool isDir = (Lt.type == 1u);
+                        if ((pass == 0u) != isDir) continue;
 
                         float3 toL    = float3(0.0f, 0.0f, 0.0f);
                         float3 Lcolor = float3(0.0f);
@@ -813,7 +818,9 @@ void fogRgen()
         float s0 = max(t0, 0.0f);
         float s1 = min(t1, tFogEnd);
         if (s1 <= s0) continue;
-        opticalDepth += sigmaT * (s1 - s0);
+        // params.x：固定透射率 T=1 —— 该盒不参与 T 的消光累加（S 仍照常贡献）
+        if (box.params.x <= 0.5f)
+            opticalDepth += sigmaT * (s1 - s0);
         tMed0 = min(tMed0, s0);
     }
     float T = exp(-opticalDepth);

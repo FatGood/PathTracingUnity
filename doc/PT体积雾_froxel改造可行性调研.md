@@ -66,7 +66,7 @@
 Game Camera（cullingMask=0）
  └─ PathTraceRenderPass.Execute  [AfterRenderingPostProcessing]
      ① 场景同步：实例变换 → TLAS、骨骼 → BLAS/蒙皮
-     ② FogBoxManager.RefreshAndUpload()        // 16×48B → host-visible SSBO
+     ② FogBoxManager.RefreshAndUpload()        // 16×64B → host-visible SSBO
      ③ PrepareDispatch(... fogRT ...) + IssuePluginEvent(EventPathTrace)
         └─ native RenderCallback（同一个 VkCommandBuffer）：
              barrier 7 图 → GENERAL
@@ -791,7 +791,7 @@ return fixed4(c.rgb * f.a + f.rgb, c.a);           // C_rr · T + S
 | `vpt_rt.h` | `kGroupCount 6→8`；新增 `kGroupFogInjectRaygen`、`kGroupFogIntegrateRaygen`；`kRaygenRecordCount` 2→4（顺序：main / inject / integrate / resolve） |
 | `vpt_dispatch.cpp` | ① 创建 3D image（`VK_IMAGE_TYPE_3D`，`R16G16B16A16_SFLOAT`，usage `SAMPLED` + `STORAGE`，GENERAL）+ storage view + sampled view + **CLAMP_TO_EDGE** sampler（现有 `s_TexSampler` 是 REPEAT，不能复用）；② descriptor layout/pool/writes 加 binding 21（storage 3D）/22（combined sampler 3D）；③ stages/groups 加 inject/integrate 两条 raygen；④ dispatch：inject `(gridX,gridY,gridZ)` → barrier（WRITE→READ）→ integrate `(gridX,gridY,1)` → barrier（WRITE→READ）→ resolve 输出分辨率；⑤ 重建 3D 图（`gridZ` 或输出分辨率变化时；仅 `fogVolumeFar` 变化不用重建，改 UBO 即可）；⑥ UBO 填 `fogParams2/3` |
 | `vpt_types.h` / UBO 结构 | `fogParams2` 语义改成 `(gridZ, zNear, zFar, k)`；新增 `fogParams3.xy = (gridX, gridY)`（`VPT_CameraData` 224→240B、`PathTraceCameraUBO` 240→256B，补 `static_assert`）。gridX/gridY 由 native 按 out/tile 算好再写真值 |
-| `vpt_api.cpp/.h`、`NativeBridge.cs` | `VPT_CameraData` 加字段（注意 Marshal 布局断言，参照 `VPT_FogBox` 的 48B 校验） |
+| `vpt_api.cpp/.h`、`NativeBridge.cs` | `VPT_CameraData` 加字段（注意 Marshal 布局断言，参照 `VPT_FogBox` 的 64B 校验） |
 | `vpt_gpu_timer.h` + C# | （可选）加「雾」计时段 |
 
 ### 8.2 shader

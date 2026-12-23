@@ -94,7 +94,7 @@ extern "C" {
         void* fogPtr, int32_t fogWidth, int32_t fogHeight);
 
     /// 每帧上传雾盒数组（须在 VPT_PrepareDispatchTextures2D 之前调用）
-    /// boxes: VPT_FogBox 数组（48B/元素）；count: 盒数（> VPT_MAX_FOG_BOXES 时截断）
+    /// boxes: VPT_FogBox 数组（64B/元素）；count: 盒数（> VPT_MAX_FOG_BOXES 时截断）
     UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API VPT_UpdateFogBoxes(
         const VPT_FogBox* boxes, int32_t count);
 

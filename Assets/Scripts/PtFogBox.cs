@@ -14,7 +14,7 @@ public enum FogBoxBoundsSource
 /// 体积雾盒（AABB 雾盒合成层）的场景侧输入。
 ///
 /// 定位：只描述「雾在哪、多浓、什么颜色」，不含任何渲染逻辑。每帧由
-/// <see cref="FogBoxManager"/> 收集 → 打包成 48B/盒 → 上传到 native 的 host-visible SSBO
+/// <see cref="FogBoxManager"/> 收集 → 打包成 64B/盒 → 上传到 native 的 host-visible SSBO
 /// （binding 20）。所以拖动本 GO、拖 sigmaT 滑杆、关 contribute 都是**实时**生效的，
 /// 不需要重建场景（方案 §5.7.4）。
 ///
@@ -61,6 +61,15 @@ public class PtFogBox : MonoBehaviour
 
     [Tooltip("临时关掉这个盒而不删 GO（false 时完全不参与渲染）。")]
     public bool contribute = true;
+
+    [Header("美术 / 渲染参数（非物理）")]
+    [Tooltip("固定透射率 T = 1.0：该盒仍然贡献散射 S，但不再衰减其后的场景颜色（合成项 C·T）。\n" +
+             "用于突出体积光的场景，防止雾把室内压得太黑。关闭时按 σt 正常计算 T。")]
+    public bool forceTransmittanceOne = false;
+
+    [Tooltip("整体缩放该盒对 S（单次散射）的贡献：1 = 原样，0 = 不贡献散射，>1 = 更亮。\n" +
+             "只缩放散射源（σs），不影响 σt / T / 光源侧衰减。")]
+    [Min(0f)] public float scatterScale = 1f;
 
     /// <summary>退化阈值：任一轴的世界尺寸 ≤ 该值就当作「没有雾」。</summary>
     public const float MinExtent = 1e-4f;
@@ -161,6 +170,9 @@ public class PtFogBox : MonoBehaviour
 
         if (sigmaT < 0f)
             Debug.LogWarning($"[PtFogBox] '{name}' 的 sigmaT < 0，已按 0（关闭该盒）处理。", this);
+
+        if (scatterScale < 0f)
+            Debug.LogWarning($"[PtFogBox] '{name}' 的 scatterScale < 0，已按 0 处理。", this);
     }
 
     private void OnDrawGizmos()

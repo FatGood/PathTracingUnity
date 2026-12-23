@@ -84,18 +84,20 @@ struct VPT_Light
 };
 static_assert(sizeof(VPT_Light) == 32, "VPT_Light must be 32 bytes");
 
-/// 雾盒（48B，与 C# FogBox 一致；shader 侧是 StructuredBuffer<VPT_FogBox>）
+/// 雾盒（64B，与 C# FogBox 一致；shader 侧是 StructuredBuffer<VPT_FogBox>）
 ///   mn     : xyz = 世界 AABB min, w = sigmaT (1/m)
 ///   mx     : xyz = 世界 AABB max, w = g（HG 非对称因子）
 ///   albedo : rgb = 单次散射反照率（σs = σt·albedo）, w = 预留（falloff / flags）
+///   params : x = 固定透射率 T=1 开关（0/1）, y = S 整体缩放, zw = 预留
 struct VPT_FogBox
 {
     float    mn[4];       // 16B
     float    mx[4];       // 16B
     float    albedo[4];   // 16B
-    // 合计 48B
+    float    params[4];   // 16B
+    // 合计 64B
 };
-static_assert(sizeof(VPT_FogBox) == 48, "VPT_FogBox must be 48 bytes");
+static_assert(sizeof(VPT_FogBox) == 64, "VPT_FogBox must be 64 bytes");
 
 /// 雾盒数量上限（C# FogBoxManager.MaxFogBoxes / shader MAX_FOG_BOXES 必须一致）
 constexpr int32_t VPT_MAX_FOG_BOXES = 16;

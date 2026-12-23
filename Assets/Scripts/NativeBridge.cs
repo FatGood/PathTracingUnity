@@ -141,7 +141,7 @@ public static class NativeBridge
     /// native 侧 memcpy 到常驻 host-visible SSBO（binding 20），并在下一个 dispatch 的
     /// barrier 里做 HOST_WRITE → SHADER_READ。盒数据最多滞后 1~3 帧（与 UBO 同一套假设）。
     /// </summary>
-    /// <param name="boxes">指向 VPT_FogBox 数组（48B/元素，pinned）</param>
+    /// <param name="boxes">指向 VPT_FogBox 数组（64B/元素，pinned）</param>
     /// <param name="count">盒数（超过 MaxFogBoxes 时 native 侧截断）</param>
     [DllImport(PluginPath, CallingConvention = CallingConvention.StdCall)]
     public static extern void VPT_UpdateFogBoxes(IntPtr boxes, int count);
@@ -579,11 +579,12 @@ public static class NativeBridge
     }
 
     /// <summary>
-    /// 雾盒（48B，与 vpt_types.h VPT_FogBox / shader StructuredBuffer&lt;VPT_FogBox&gt; 一致）。
+    /// 雾盒（64B，与 vpt_types.h VPT_FogBox / shader StructuredBuffer&lt;VPT_FogBox&gt; 一致）。
     /// 用 Vector4 而不是 float[]，避免 Marshal 时的托管数组开销（每帧上传）。
     ///   mn     : xyz = 世界 AABB min, w = sigmaT (1/m)
     ///   mx     : xyz = 世界 AABB max, w = g（HG 非对称因子）
     ///   albedo : rgb = 单次散射反照率（σs = σt·albedo）, w = 预留
+    ///   params : x = 固定透射率 T=1 开关(0/1), y = S 整体缩放, zw = 预留
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct VPT_FogBox
@@ -591,6 +592,7 @@ public static class NativeBridge
         public Vector4 mn;
         public Vector4 mx;
         public Vector4 albedo;
+        public Vector4 renderParams;
     }
 
     /// <summary>相机数据（P/Invoke 传输用）</summary>
@@ -637,8 +639,8 @@ public static class NativeBridge
     static NativeBridge()
     {
         int fogBoxSize = Marshal.SizeOf<VPT_FogBox>();
-        if (fogBoxSize != 48)
-            Debug.LogError($"[NativeBridge] VPT_FogBox size {fogBoxSize} != 48 — C#/C++ 布局不一致！");
+        if (fogBoxSize != 64)
+            Debug.LogError($"[NativeBridge] VPT_FogBox size {fogBoxSize} != 64 — C#/C++ 布局不一致！");
 
         int camSize = Marshal.SizeOf<VPT_CameraData>();
         if (camSize != 256)
